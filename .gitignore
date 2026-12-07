@@ -1,4 +1,5 @@
 # Built binary
 POC/showhidden
+build/
 
 .DS_Store

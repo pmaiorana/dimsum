@@ -34,12 +34,23 @@ It also handles:
 
 ## Build and run
 
+Build the app:
+
+```sh
+POC/build-app.sh [signing identity]
+open build/ShowHidden.app
+```
+
+On first launch, grant ShowHidden Accessibility permission, then open it again. With no signing identity the build is signed ad-hoc, which loses the permission on every rebuild. Pass a certificate's SHA-1 (from `security find-identity -v -p codesigning`) to keep it.
+
+For quick testing you can also build and run a bare binary, which uses the terminal's Accessibility permission:
+
 ```sh
 swiftc -O POC/ShowHidden.swift -o POC/showhidden
 POC/showhidden
 ```
 
-When run from a terminal, it uses the terminal's Accessibility permission.
+Set `SHOWHIDDEN_LOG=1` to log hover, fade and refresh events to stderr.
 
 ## Menu bar options
 
@@ -56,5 +67,7 @@ When run from a terminal, it uses the terminal's Accessibility permission.
 ## Repo layout
 
 - `POC/ShowHidden.swift`: the app.
+- `POC/Info.plist`, `POC/build-app.sh`: the app bundle and its build script.
 - `Spike/dock-ax.swift`: the first test, which prints the Dock's Accessibility tree to check that icon positions are available.
+- `Spike/dock-notifications.swift`: lists which Accessibility notifications the Dock sends. Only items added and removed, selection and focus, so ShowHidden still checks the Dock twice a second.
 - `PLAN.md`: the original plan.

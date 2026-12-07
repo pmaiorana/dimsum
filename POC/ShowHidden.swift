@@ -7,41 +7,90 @@ import ApplicationServices
 // MARK: - Dock accessibility
 
 struct DockIcon {
+    let element: AXUIElement
     let url: URL
     let frame: CGRect // AX coordinates: origin top-left of the primary screen
     let badge: String? // Badge text, e.g. "3"
 }
 
+/// Reads the Dock through Accessibility. Each call is a round trip to the Dock process,
+/// so reads are batched and the list element is cached.
 enum DockAX {
+    private static var cachedPID: pid_t = 0
+    private static var cachedList: AXUIElement?
+
+    static var dockPID: pid_t? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier
+    }
+
     static func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
         var v: AnyObject?
         return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
     }
 
     static func frame(_ el: AXUIElement) -> CGRect? {
-        guard let p = attr(el, kAXPositionAttribute), let s = attr(el, kAXSizeAttribute) else { return nil }
+        values(el, [kAXPositionAttribute, kAXSizeAttribute]).flatMap { frame(position: $0[0], size: $0[1]) }
+    }
+
+    /// Several attributes in one round trip. Missing ones come back as nil.
+    static func values(_ el: AXUIElement, _ names: [String]) -> [AnyObject?]? {
+        var out: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &out) == .success,
+              let array = out as? [AnyObject], array.count == names.count else { return nil }
+        // Missing attributes are returned as AXValues holding an error.
+        return array.map { v in
+            CFGetTypeID(v) == AXValueGetTypeID() && AXValueGetType(v as! AXValue) == .axError ? nil : v
+        }
+    }
+
+    static func frame(position: AnyObject?, size: AnyObject?) -> CGRect? {
+        guard let position, let size, CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
+        else { return nil }
         var pt = CGPoint.zero, sz = CGSize.zero
-        guard AXValueGetValue(p as! AXValue, .cgPoint, &pt),
-              AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(size as! AXValue, .cgSize, &sz) else { return nil }
         return CGRect(origin: pt, size: sz)
     }
 
-    /// App items in the Dock, plus the Dock list's own frame.
+    /// The Dock's icon list, cached until the Dock restarts or the element stops answering.
+    static func list() -> AXUIElement? {
+        guard let pid = dockPID else { return nil }
+        if pid == cachedPID, let cachedList { return cachedList }
+        let app = AXUIElementCreateApplication(pid)
+        let found = (attr(app, kAXChildrenAttribute) as? [AXUIElement])?
+            .first { attr($0, kAXRoleAttribute) as? String == "AXList" }
+        cachedPID = pid
+        cachedList = found
+        return found
+    }
+
+    static func invalidate() { cachedList = nil; cachedPID = 0 }
+
+    /// Cheap check for layout changes: the list's frame and item count (two round trips).
+    static func signature() -> String? {
+        guard let list = list(), let f = frame(list) else { invalidate(); return nil }
+        var count: CFIndex = 0
+        AXUIElementGetAttributeValueCount(list, kAXChildrenAttribute as CFString, &count)
+        return "\(f) \(count)"
+    }
+
+    static func badge(_ el: AXUIElement) -> String? {
+        (attr(el, "AXStatusLabel") as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// App items in the Dock, plus the Dock list's own frame. One round trip per item.
     static func appItems() -> (list: CGRect?, items: [DockIcon]) {
-        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first
-        else { return (nil, []) }
-        let app = AXUIElementCreateApplication(dock.processIdentifier)
-        guard let children = attr(app, kAXChildrenAttribute) as? [AXUIElement],
-              let list = children.first(where: { attr($0, kAXRoleAttribute) as? String == "AXList" })
-        else { return (nil, []) }
+        guard let list = list(), let listFrame = frame(list) else { invalidate(); return (nil, []) }
+        let names = [kAXSubroleAttribute, kAXURLAttribute, kAXPositionAttribute, kAXSizeAttribute, "AXStatusLabel"]
         let items = (attr(list, kAXChildrenAttribute) as? [AXUIElement] ?? []).compactMap { el -> DockIcon? in
-            guard attr(el, kAXSubroleAttribute) as? String == "AXApplicationDockItem",
-                  let url = attr(el, kAXURLAttribute) as? URL,
-                  let f = frame(el) else { return nil }
-            let badge = (attr(el, "AXStatusLabel") as? String).flatMap { $0.isEmpty ? nil : $0 }
-            return DockIcon(url: url.standardizedFileURL, frame: f, badge: badge)
+            guard let v = values(el, names),
+                  v[0] as? String == "AXApplicationDockItem",
+                  let url = v[1] as? URL,
+                  let f = frame(position: v[2], size: v[3]) else { return nil }
+            let badge = (v[4] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            return DockIcon(element: el, url: url.standardizedFileURL, frame: f, badge: badge)
         }
-        return (frame(list), items)
+        return (listFrame, items)
     }
 }
 
@@ -123,6 +172,9 @@ final class Overlay {
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.contentView = view
+        // Fades run on the view's layer with Core Animation, not on the window's alpha: AppKit's window
+        // fade mishandles being interrupted (a reversed fade could later finish instantly).
+        view.wantsLayer = true
         view.icon = NSWorkspace.shared.icon(forFile: url.path)
     }
 
@@ -152,19 +204,33 @@ final class Overlay {
     static let fadeIn: TimeInterval = ProcessInfo.processInfo.environment["SHOWHIDDEN_FADE_IN"].flatMap(Double.init) ?? 0.2
     static let fadeOut: TimeInterval = ProcessInfo.processInfo.environment["SHOWHIDDEN_FADE_OUT"].flatMap(Double.init) ?? 0.2
     private var shown = false
+    private var fadeID = 0 // only the latest fade's completion counts
+
+    /// What's on screen right now, including mid-fade.
+    private var opacity: Float {
+        guard let layer = view.layer else { return 0 }
+        return layer.presentation()?.opacity ?? layer.opacity
+    }
 
     func show() {
         guard !shown else { return }
-        log("show \(panel.frame.minX) visible=\(panel.isVisible) alpha=\(panel.alphaValue)")
+        log("show \(panel.frame.minX) visible=\(panel.isVisible) opacity=\(opacity)")
         shown = true
-        if !panel.isVisible { panel.alphaValue = 0; panel.orderFrontRegardless() }
+        if !panel.isVisible {
+            setOpacity(0)
+            panel.orderFrontRegardless()
+        }
         // Ease in-out: ease-out jumps a third of the way in the first frame and reads as instant.
         fade(to: 1, duration: Self.fadeIn, timing: CAMediaTimingFunction(name: .easeInEaseOut))
     }
 
+    func setBadge(_ badge: String?) {
+        if view.badge != badge { view.badge = badge; view.needsDisplay = true }
+    }
+
     func hide(then done: (() -> Void)? = nil) {
         guard shown else { done?(); return }
-        log("hide \(panel.frame.minX) alpha=\(panel.alphaValue)")
+        log("hide \(panel.frame.minX) opacity=\(opacity)")
         shown = false
         // Strong capture: a removed overlay must live until its fade finishes.
         // Drop most of the dimming in the first few frames (so a misplaced overlay is faint),
@@ -176,19 +242,63 @@ final class Overlay {
         }
     }
 
-    private func fade(to alpha: CGFloat, duration: TimeInterval,
+    /// Set opacity immediately, cancelling any fade.
+    private func setOpacity(_ value: Float) {
+        fadeID += 1
+        guard let layer = view.layer else { return }
+        layer.removeAnimation(forKey: "fade")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = value
+        CATransaction.commit()
+    }
+
+    /// Fade from whatever is on screen now. A new fade replaces the running one, and only the
+    /// latest fade's completion runs.
+    private func fade(to target: Float, duration: TimeInterval,
                       timing: CAMediaTimingFunction, done: (() -> Void)? = nil) {
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = duration
-            ctx.timingFunction = timing
-            panel.animator().alphaValue = alpha
-        }, completionHandler: done)
+        let from = opacity // read before removing the running fade
+        setOpacity(target)
+        let id = fadeID
+        guard let layer = view.layer else { done?(); return }
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = from
+        anim.toValue = target
+        anim.duration = duration
+        anim.timingFunction = timing
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [self] in
+            guard self.fadeID == id else { return }
+            done?()
+        }
+        layer.add(anim, forKey: "fade")
+        CATransaction.commit()
     }
 }
 
 // MARK: - Controller
 
-final class Controller: NSObject {
+final class Controller: NSObject, NSMenuDelegate {
+    /// The global mouse watcher makes this app's own menu stutter on hover, so it's off while the menu is open.
+    func startMouseMonitor() {
+        guard mouseMonitor == nil else { return }
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
+            self?.mouseMoved()
+        }
+    }
+
+    func stopMouseMonitor() {
+        if let m = mouseMonitor { NSEvent.removeMonitor(m) }
+        mouseMonitor = nil
+    }
+
+    func menuWillOpen(_ menu: NSMenu) { stopMouseMonitor() }
+
+    func menuDidClose(_ menu: NSMenu) {
+        startMouseMonitor()
+        mouseMoved() // catch up on where the cursor went while the menu was open
+    }
+
     var overlays: [URL: Overlay] = [:]
     var timer: Timer?
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -203,6 +313,16 @@ final class Controller: NSObject {
     var settleTimer: Timer?
     var mouseMonitor: Any?
 
+    // Change detection. The Dock sends no notifications for moves, resizes or badges, so a cheap
+    // check runs twice a second and a full read only happens when something changed.
+    var lastSignature: String?
+    var lastFullRead = Date.distantPast
+    var elements: [URL: AXUIElement] = [:] // Dock items of dimmed apps, for badge checks
+    var axObserver: AXObserver?
+    var observedPID: pid_t = 0
+    var pendingRefresh: DispatchWorkItem?
+    static let backstopInterval: TimeInterval = 5
+
     func start() {
         statusItem.button?.image = NSImage(systemSymbolName: "dock.rectangle", accessibilityDescription: "ShowHidden")
         buildMenu()
@@ -215,15 +335,72 @@ final class Controller: NSObject {
         }
         NotificationCenter.default.addObserver(self, selector: #selector(refresh),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            self?.mouseMoved()
+        startMouseMonitor()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+        timer?.tolerance = 0.1 // lets macOS group wake-ups
+        if logging {
+            Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                log("status mouseEvents=\(self.mouseEventCount) hovering=\(self.hovering) settling=\(self.settleTimer != nil) "
+                    + "magnifies=\(Settings.magnifies) hoverRect=\(String(describing: self.hoverRect)) mouse=\(NSEvent.mouseLocation)")
+                self.mouseEventCount = 0
+            }
         }
-        // Fallback poll for Dock layout changes (reordering, items added) that no notification covers.
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.refresh() }
+        observeDock()
         refresh()
     }
 
+    /// Twice a second: a cheap check, with a full read only when the Dock's frame or item count changed,
+    /// or every few seconds as a backstop (e.g. icons reordered with magnification off).
+    func tick() {
+        if DockAX.dockPID != observedPID { DockAX.invalidate(); observeDock(); return refresh() }
+        guard enabled, !hovering, settleTimer == nil else { return }
+        let anyHidden = NSWorkspace.shared.runningApplications.contains { $0.isHidden }
+        guard anyHidden else { return overlays.isEmpty ? () : refresh() }
+        if DockAX.signature() != lastSignature || Date().timeIntervalSince(lastFullRead) > Self.backstopInterval {
+            return refresh()
+        }
+        // Badges change without notice: read just the dimmed apps' badges.
+        for (url, el) in elements {
+            overlays[url]?.setBadge(DockAX.badge(el))
+        }
+    }
+
+    /// Listen for the Dock's own notifications: items added or removed, and the cursor moving
+    /// over items (which covers reordering). Each schedules one full read.
+    func observeDock() {
+        if let old = axObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(old), .defaultMode)
+            axObserver = nil
+        }
+        guard let pid = DockAX.dockPID, let list = DockAX.list() else { observedPID = 0; return }
+        observedPID = pid
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            Unmanaged<Controller>.fromOpaque(refcon).takeUnretainedValue().scheduleRefresh()
+        }
+        var observer: AXObserver?
+        guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return }
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        for name in [kAXCreatedNotification, kAXUIElementDestroyedNotification, kAXSelectedChildrenChangedNotification] {
+            AXObserverAddNotification(observer, list, name as CFString, me)
+        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        axObserver = observer
+    }
+
+    /// Coalesce bursts of notifications into one full read.
+    func scheduleRefresh() {
+        pendingRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.refresh() }
+        pendingRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    var mouseEventCount = 0 // for the debug log
+
     func mouseMoved() {
+        mouseEventCount += 1
         let over = hoverRect?.contains(NSEvent.mouseLocation) ?? false
         guard over != hovering else { return }
         log("hover \(over) mouse=\(NSEvent.mouseLocation) rect=\(String(describing: hoverRect))")
@@ -305,6 +482,7 @@ final class Controller: NSObject {
 
     func buildMenu() {
         let menu = NSMenu()
+        menu.delegate = self
         let toggle = NSMenuItem(title: "Dim Hidden Apps", action: #selector(toggleEnabled), keyEquivalent: "")
         toggle.target = self
         toggle.state = enabled ? .on : .off
@@ -349,7 +527,11 @@ final class Controller: NSObject {
         // While hovering or settling, overlays stay hidden; positions are in flux.
         guard !hovering, settleTimer == nil else { return }
 
+        pendingRefresh?.cancel()
+        lastSignature = DockAX.signature()
+        lastFullRead = Date()
         let (list, items) = DockAX.appItems()
+        elements = Dictionary(items.filter { hidden.contains($0.url) }.map { ($0.url, $0.element) }, uniquingKeysWith: { a, _ in a })
         if let list { edge = Self.edge(of: list, primary: primary.frame) }
         // Hide-on-hover is only needed when magnification moves icons around.
         hoverRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height) : nil }
@@ -408,6 +590,7 @@ final class Controller: NSObject {
     func removeAll() {
         for o in overlays.values { o.hide() }
         overlays.removeAll()
+        elements.removeAll()
     }
 }
 
