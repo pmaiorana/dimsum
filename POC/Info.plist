@@ -2,33 +2,33 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleIdentifier</key>
-	<string>com.pmaiorana.dimsum</string>
-	<key>CFBundleName</key>
-	<string>dimsum</string>
 	<key>CFBundleDisplayName</key>
 	<string>dimsum</string>
 	<key>CFBundleExecutable</key>
 	<string>dimsum</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.pmaiorana.dimsum</string>
+	<key>CFBundleName</key>
+	<string>dimsum</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1</string>
+	<string>1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>27.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
 	<key>SUFeedURL</key>
 	<string>https://raw.githubusercontent.com/pmaiorana/dimsum/main/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>1J8hu+1M2e0e3OqDwo1bIqeM9kd1Eb+LM0UcKB45dcg=</string>
-	<key>SUEnableAutomaticChecks</key>
-	<true/>
 </dict>
 </plist>

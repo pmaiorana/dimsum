@@ -1,0 +1,14 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>dimsum</title>
+        <item>
+            <title>1.0</title>
+            <pubDate>Tue, 08 Dec 2026 08:43:59 -0500</pubDate>
+            <sparkle:version>2</sparkle:version>
+            <sparkle:shortVersionString>1.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/pmaiorana/dimsum/releases/download/v1.0/dimsum-1.0.zip" length="1223516" type="application/octet-stream" sparkle:edSignature="jnIu++mIiZvNeRtuwbkYJVM4TkFYCAOCwyGHrT8sJK9fVQ3e3mnVcsoGpeiZ+kDfasFNn9qQ7DcHXxU0+UAuDw=="/>
+        </item>
+    </channel>
+</rss>
