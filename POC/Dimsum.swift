@@ -164,8 +164,10 @@ final class OverlayView: NSView {
 final class Overlay {
     let panel: NSPanel
     let view = OverlayView()
+    let url: URL
 
     init(url: URL) {
+        self.url = url
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: true)
         panel.isOpaque = false
@@ -184,7 +186,7 @@ final class Overlay {
     func update(frame: NSRect, tint: NSColor, badge: String?) {
         place(frame)
         if view.tint != tint { view.tint = tint; view.needsDisplay = true }
-        if view.badge != badge { view.badge = badge; view.needsDisplay = true }
+        setBadge(badge)
         show()
     }
 
@@ -228,7 +230,10 @@ final class Overlay {
     }
 
     func setBadge(_ badge: String?) {
-        if view.badge != badge { view.badge = badge; view.needsDisplay = true }
+        guard view.badge != badge else { return }
+        log("badge \(url.lastPathComponent): \(view.badge ?? "none") -> \(badge ?? "none")")
+        view.badge = badge
+        view.needsDisplay = true
     }
 
     func hide(then done: (() -> Void)? = nil) {
@@ -665,6 +670,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let hidden: Set<URL> = enabled
             ? Set(NSWorkspace.shared.runningApplications.filter(\.isHidden).compactMap { $0.bundleURL?.standardizedFileURL })
             : []
+        // Forget remembered badges only once their app is unhidden. Not when its item is briefly missing
+        // from the Dock's list (it is, mid-drag) or the Dock is off screen (auto-hide).
+        for url in knownBadges.keys where !hidden.contains(url) { log("badge forgotten: \(url.lastPathComponent)") }
+        knownBadges = knownBadges.filter { hidden.contains($0.key) }
         guard !hidden.isEmpty, let primary = NSScreen.screens.first else { return removeAll() }
         // While hovering or settling, overlays stay hidden; positions are in flux.
         guard !hovering, settleTimer == nil else { return }
@@ -706,8 +715,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             overlays[url] = nil
             overlay.hide()
         }
-        // Forget badges of apps no longer dimmed.
-        knownBadges = knownBadges.filter { seen.contains($0.key) }
     }
 
     /// Last badge each dimmed app's Dock item reported.
@@ -758,7 +765,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for o in overlays.values { o.hide() }
         overlays.removeAll()
         elements.removeAll()
-        knownBadges.removeAll()
     }
 }
 
