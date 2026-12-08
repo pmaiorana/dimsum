@@ -40,7 +40,7 @@ POC/build-app.sh [signing identity]
 open build/dimsum.app
 ```
 
-On first launch, grant dimsum Accessibility permission, then open it again. With no signing identity the build is signed ad-hoc, which loses the permission on every rebuild. Pass a certificate's SHA-1 (from `security find-identity -v -p codesigning`) to keep it.
+The build script downloads the pinned Sparkle release into `Vendor/` (not committed) and checks its hash. On first launch, grant dimsum Accessibility permission, then open it again. With no signing identity the build is signed ad-hoc, which loses the permission on every rebuild. Pass a certificate's SHA-1 (from `security find-identity -v -p codesigning`) to keep it.
 
 For quick testing you can also build and run a bare binary, which uses the terminal's Accessibility permission:
 
@@ -51,6 +51,24 @@ POC/dimsum
 
 Set `DIMSUM_LOG=1` to log hover, fade and refresh events to stderr.
 
+## Updates and releases
+
+dimsum updates itself with [Sparkle](https://sparkle-project.org). It checks `appcast.xml` in this repo once a day; each version's download is attached to a GitHub Release. Every update is signed with a private key kept in the maintainer's login Keychain, and the app checks it against `SUPublicEDKey` in `Info.plist`.
+
+To publish a release (needs a Developer ID Application certificate and notarization credentials; see the top of the script):
+
+```sh
+POC/release.sh <version> "<Developer ID Application identity>"
+```
+
+It builds, notarizes and staples the app, zips it, adds it to `appcast.xml`, publishes the GitHub Release, and commits and pushes the appcast.
+
+To test an update without publishing, serve a test appcast locally and launch with `DIMSUM_FEED_URL`:
+
+```sh
+open --env DIMSUM_FEED_URL=http://127.0.0.1:8123/appcast.xml build/dimsum.app
+```
+
 ## Settings
 
 dimsum has no menu bar icon. Open the app to show its settings window; it also appears in the Dock while the window is open. When macOS starts it at login, it stays in the background.
@@ -59,6 +77,7 @@ dimsum has no menu bar icon. Open the app to show its settings window; it also a
 - **Opacity:** how strong the dimming is, 30–70%.
 - **Tint:** Dark, Default or Light. Pick the one closest to your Dock's background, which changes with your wallpaper.
 - **Open at login:** on by default.
+- **Check for updates automatically:** on by default. **Check for Updates…** checks now.
 - **Quit:** stops dimsum. **Done** (or ⌘W) closes the window and leaves it running.
 
 ## Known limitations
@@ -71,6 +90,8 @@ dimsum has no menu bar icon. Open the app to show its settings window; it also a
 
 - `POC/Dimsum.swift`: the app.
 - `POC/Info.plist`, `POC/build-app.sh`: the app bundle and its build script.
+- `POC/fetch-sparkle.sh`: downloads the pinned Sparkle release. `POC/release.sh`: publishes a release.
+- `appcast.xml` (once the first release is out): the update feed Sparkle reads.
 - `POC/AppIcon.icns`: the app icon. Its sources are in `POC/Icon/`: `DimSum.svg`, a 1024 px PNG, and an `AppIcon.appiconset` for an Xcode asset catalog.
 - `Spike/dock-ax.swift`: the first test, which prints the Dock's Accessibility tree to check that icon positions are available.
 - `Spike/dock-notifications.swift`: lists which Accessibility notifications the Dock sends. Only items added and removed, selection and focus, so dimsum still checks the Dock twice a second.

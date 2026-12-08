@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
-	<string>com.pmaiorana.ShowHidden</string>
+	<string>com.pmaiorana.dimsum</string>
 	<key>CFBundleName</key>
 	<string>dimsum</string>
 	<key>CFBundleDisplayName</key>
@@ -23,6 +23,12 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://raw.githubusercontent.com/pmaiorana/dimsum/main/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>1J8hu+1M2e0e3OqDwo1bIqeM9kd1Eb+LM0UcKB45dcg=</string>
+	<key>SUEnableAutomaticChecks</key>
 	<true/>
 </dict>
 </plist>

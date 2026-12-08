@@ -4,6 +4,7 @@
 import AppKit
 import ApplicationServices
 import ServiceManagement
+import Sparkle
 import SwiftUI
 
 // MARK: - Dock accessibility
@@ -325,6 +326,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             setLaunchAtLogin(true)
         }
         start()
+        _ = updaterController // starts Sparkle's scheduled checks
         // Opened by the person: show settings. Started at login: stay in the background.
         if !launchedAtLogin() { showSettings() }
     }
@@ -579,6 +581,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     lazy var settingsModel = SettingsModel(controller: self)
 
+    // MARK: Updates (Sparkle)
+
+    /// Checks the appcast daily (SUEnableAutomaticChecks in Info.plist) and on request.
+    lazy var updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self,
+                                                              userDriverDelegate: self)
+
+    @objc func checkForUpdates(_ sender: Any?) { updaterController.checkForUpdates(sender) }
+
     func showSettings() {
         // A Dock icon and menus (for ⌘W and ⌘Q) only while the window is open.
         if NSApp.activationPolicy() != .regular {
@@ -608,6 +618,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let main = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates(_:)), keyEquivalent: "").target = self
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit dimsum", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         main.addItem(appItem)
@@ -711,6 +723,27 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+// MARK: - Update prompts
+
+/// dimsum has no Dock icon most of the time, so Sparkle asks background apps to opt in to
+/// "gentle" reminders. A scheduled update alert brings the app forward so it isn't hidden behind
+/// other windows.
+extension Controller: SPUUpdaterDelegate {
+    /// DIMSUM_FEED_URL points Sparkle at a different appcast, for testing updates before a release.
+    func feedURLString(for updater: SPUUpdater) -> String? {
+        ProcessInfo.processInfo.environment["DIMSUM_FEED_URL"]
+    }
+}
+
+extension Controller: SPUStandardUserDriverDelegate {
+    var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem,
+                                                   state: SPUUserUpdateState) {
+        if handleShowingUpdate && !state.userInitiated { NSApp.activate() }
+    }
+}
+
 // MARK: - Settings view
 
 final class SettingsModel: ObservableObject {
@@ -719,6 +752,7 @@ final class SettingsModel: ObservableObject {
     @Published var opacity = 50 { didSet { Settings.opacity = CGFloat(opacity) / 100; controller.refresh() } }
     @Published var tint = 36 { didSet { Settings.tintWhite = CGFloat(tint) / 100; controller.refresh() } }
     @Published var openAtLogin = false
+    @Published var autoUpdate = true { didSet { controller.updaterController.updater.automaticallyChecksForUpdates = autoUpdate } }
 
     init(controller: Controller) { self.controller = controller }
 
@@ -728,6 +762,7 @@ final class SettingsModel: ObservableObject {
         opacity = Int((Settings.opacity * 100).rounded())
         tint = Int((Settings.tintWhite * 100).rounded())
         openAtLogin = SMAppService.mainApp.status == .enabled
+        autoUpdate = controller.updaterController.updater.automaticallyChecksForUpdates
     }
 
     func setOpenAtLogin(_ on: Bool) {
@@ -758,6 +793,10 @@ struct SettingsView: View {
                 Section {
                     Toggle("Open at login", isOn: Binding(get: { model.openAtLogin },
                                                           set: { model.setOpenAtLogin($0) }))
+                    Toggle("Check for updates automatically", isOn: $model.autoUpdate)
+                    LabeledContent("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")") {
+                        Button("Check for Updates…") { model.controller.checkForUpdates(nil) }
+                    }
                 } footer: {
                     Text("dimsum runs in the background. Open it again to show this window.")
                         .foregroundStyle(.secondary)

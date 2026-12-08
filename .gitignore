@@ -1,5 +1,6 @@
 # Built binary
 POC/dimsum
 build/
+Vendor/
 
 .DS_Store
