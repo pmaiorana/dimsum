@@ -28,6 +28,13 @@ It also handles:
 - **Dock position and size.** Bottom, left and right, plus Docks that shrink to fit the screen.
 - **Badges.** Notification badges are dimmed with the icon.
 
+## Install
+
+1. Download `dimsum-<version>.zip` from the [latest release](https://github.com/pmaiorana/dimsum/releases/latest), unzip it, and move `dimsum.app` to Applications.
+2. Open it. macOS asks for Accessibility permission: turn on **dimsum** in System Settings → Privacy & Security → Accessibility, then open dimsum again.
+
+It updates itself from then on.
+
 ## Requirements
 
 - macOS 27
@@ -41,13 +48,6 @@ open build/dimsum.app
 ```
 
 The build script downloads the pinned Sparkle release into `Vendor/` (not committed) and checks its hash. On first launch, grant dimsum Accessibility permission, then open it again. With no signing identity the build is signed ad-hoc, which loses the permission on every rebuild. Pass a certificate's SHA-1 (from `security find-identity -v -p codesigning`) to keep it.
-
-For quick testing you can also build and run a bare binary, which uses the terminal's Accessibility permission:
-
-```sh
-swiftc -O -parse-as-library POC/Dimsum.swift -o POC/dimsum
-POC/dimsum
-```
 
 Set `DIMSUM_LOG=1` to log hover, fade and refresh events to stderr.
 
@@ -97,3 +97,7 @@ dimsum has no menu bar icon. Open the app to show its settings window; it also a
 - `Spike/dock-ax.swift`: the first test, which prints the Dock's Accessibility tree to check that icon positions are available.
 - `Spike/dock-notifications.swift`: lists which Accessibility notifications the Dock sends. Only items added and removed, selection and focus, so dimsum still checks the Dock twice a second.
 - `PLAN.md`: the original plan.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
