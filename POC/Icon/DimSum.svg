@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A303B"/><stop offset="1" stop-color="#0D1015"/></linearGradient>
+<linearGradient id="rim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.16"/><stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.02"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0.06"/></linearGradient>
+<radialGradient id="glow"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.45"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient>
+<radialGradient id="shadow"><stop offset="0.7" stop-color="#000000" stop-opacity="0.55"/><stop offset="1" stop-color="#000000" stop-opacity="0"/></radialGradient>
+<linearGradient id="knob" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#F2F4F7"/><stop offset="1" stop-color="#9AA2AE"/></linearGradient>
+<linearGradient id="face" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C9CED6"/><stop offset="1" stop-color="#EEF1F4"/></linearGradient>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+<rect x="104" y="104" width="816" height="816" rx="181" fill="none" stroke="url(#rim)" stroke-width="8"/>
+<circle cx="306" cy="736" r="56" fill="url(#glow)"/><circle cx="306" cy="736" r="30" fill="#F4F7FB" fill-opacity="1"/><circle cx="220" cy="530" r="30" fill="#F4F7FB" fill-opacity="0.82"/><circle cx="306" cy="324" r="30" fill="#F4F7FB" fill-opacity="0.64"/><circle cx="512" cy="238" r="30" fill="#F4F7FB" fill-opacity="0.48"/><circle cx="718" cy="324" r="30" fill="#F4F7FB" fill-opacity="0.34"/><circle cx="804" cy="530" r="30" fill="#F4F7FB" fill-opacity="0.22"/><circle cx="718" cy="736" r="30" fill="#F4F7FB" fill-opacity="0.12"/>
+<circle cx="512" cy="552" r="232" fill="url(#shadow)"/>
+<circle cx="512" cy="530" r="196" fill="url(#knob)"/>
+<circle cx="512" cy="530" r="170" fill="url(#face)"/>
+<line x1="467" y1="485" x2="416" y2="434" stroke="#1B2029" stroke-width="30" stroke-linecap="round"/>
+</svg>

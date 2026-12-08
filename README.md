@@ -1,4 +1,4 @@
-# showhidden
+# dimsum
 
 Dims the Dock icons of hidden apps on macOS 27.
 
@@ -10,11 +10,11 @@ macOS used to have a hidden setting that made hidden apps' Dock icons translucen
 defaults write com.apple.dock showhidden -bool true
 ```
 
-It shows at a glance which apps you've hidden with ⌘H. On macOS 27 the setting no longer does anything. showhidden brings the effect back without changing any system files or turning off System Integrity Protection.
+It shows at a glance which apps you've hidden with ⌘H. On macOS 27 the setting no longer does anything. dimsum brings the effect back without changing any system files or turning off System Integrity Protection.
 
 ## How it works
 
-showhidden runs in the background. It doesn't change the Dock. It draws a tinted, click-through layer on top of each hidden app's icon.
+dimsum runs in the background. It doesn't change the Dock. It draws a tinted, click-through layer on top of each hidden app's icon.
 
 - It finds hidden apps through `NSWorkspace`.
 - It finds where each icon sits through the Dock's Accessibility interface.
@@ -37,29 +37,29 @@ It also handles:
 
 ```sh
 POC/build-app.sh [signing identity]
-open build/showhidden.app
+open build/dimsum.app
 ```
 
-On first launch, grant showhidden Accessibility permission, then open it again. With no signing identity the build is signed ad-hoc, which loses the permission on every rebuild. Pass a certificate's SHA-1 (from `security find-identity -v -p codesigning`) to keep it.
+On first launch, grant dimsum Accessibility permission, then open it again. With no signing identity the build is signed ad-hoc, which loses the permission on every rebuild. Pass a certificate's SHA-1 (from `security find-identity -v -p codesigning`) to keep it.
 
 For quick testing you can also build and run a bare binary, which uses the terminal's Accessibility permission:
 
 ```sh
-swiftc -O POC/ShowHidden.swift -o POC/showhidden
-POC/showhidden
+swiftc -O POC/Dimsum.swift -o POC/dimsum
+POC/dimsum
 ```
 
-Set `SHOWHIDDEN_LOG=1` to log hover, fade and refresh events to stderr.
+Set `DIMSUM_LOG=1` to log hover, fade and refresh events to stderr.
 
 ## Settings
 
-showhidden has no menu bar icon. Open the app to show its settings window; it also appears in the Dock while the window is open. When macOS starts it at login, it stays in the background.
+dimsum has no menu bar icon. Open the app to show its settings window; it also appears in the Dock while the window is open. When macOS starts it at login, it stays in the background.
 
 - **Enabled:** turn dimming on or off.
 - **Opacity:** how strong the dimming is, 30–70%.
 - **Tint:** Dark, Default or Light. Pick the one closest to your Dock's background, which changes with your wallpaper.
 - **Open at login:** on by default.
-- **Quit:** stops showhidden. **Done** (or ⌘W) closes the window and leaves it running.
+- **Quit:** stops dimsum. **Done** (or ⌘W) closes the window and leaves it running.
 
 ## Known limitations
 
@@ -69,13 +69,9 @@ showhidden has no menu bar icon. Open the app to show its settings window; it al
 
 ## Repo layout
 
-- `POC/ShowHidden.swift`: the app.
+- `POC/Dimsum.swift`: the app.
 - `POC/Info.plist`, `POC/build-app.sh`: the app bundle and its build script.
-- `POC/AppIcon.icns`: the app icon, made by `POC/Icon/make-icon.swift`:
-  ```sh
-  swift POC/Icon/make-icon.swift /tmp/AppIcon.iconset
-  iconutil -c icns /tmp/AppIcon.iconset -o POC/AppIcon.icns
-  ```
+- `POC/AppIcon.icns`: the app icon. Its sources are in `POC/Icon/`: `DimSum.svg`, a 1024 px PNG, and an `AppIcon.appiconset` for an Xcode asset catalog.
 - `Spike/dock-ax.swift`: the first test, which prints the Dock's Accessibility tree to check that icon positions are available.
-- `Spike/dock-notifications.swift`: lists which Accessibility notifications the Dock sends. Only items added and removed, selection and focus, so showhidden still checks the Dock twice a second.
+- `Spike/dock-notifications.swift`: lists which Accessibility notifications the Dock sends. Only items added and removed, selection and focus, so dimsum still checks the Dock twice a second.
 - `PLAN.md`: the original plan.

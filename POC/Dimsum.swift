@@ -1,6 +1,6 @@
-// showhidden: dim hidden apps' Dock icons with click-through overlays.
-// Build: swiftc -O POC/ShowHidden.swift -o POC/showhidden
-// Run:   POC/showhidden   (the launching terminal needs Accessibility permission)
+// dimsum: dim hidden apps' Dock icons with click-through overlays.
+// Build: swiftc -O POC/Dimsum.swift -o POC/dimsum
+// Run:   POC/dimsum   (the launching terminal needs Accessibility permission)
 import AppKit
 import ApplicationServices
 import ServiceManagement
@@ -96,8 +96,8 @@ enum DockAX {
     }
 }
 
-/// Debug log to stderr (unbuffered), only when SHOWHIDDEN_LOG is set.
-let logging = ProcessInfo.processInfo.environment["SHOWHIDDEN_LOG"] != nil
+/// Debug log to stderr (unbuffered), only when DIMSUM_LOG is set.
+let logging = ProcessInfo.processInfo.environment["DIMSUM_LOG"] != nil
 let logStart = Date()
 func log(_ s: @autoclosure () -> String) {
     guard logging else { return }
@@ -202,9 +202,9 @@ final class Overlay {
         if view.iconRect != inner { view.iconRect = inner; view.needsDisplay = true }
     }
 
-    // SHOWHIDDEN_FADE_IN / SHOWHIDDEN_FADE_OUT override the fade lengths in seconds, for testing.
-    static let fadeIn: TimeInterval = ProcessInfo.processInfo.environment["SHOWHIDDEN_FADE_IN"].flatMap(Double.init) ?? 0.2
-    static let fadeOut: TimeInterval = ProcessInfo.processInfo.environment["SHOWHIDDEN_FADE_OUT"].flatMap(Double.init) ?? 0.2
+    // DIMSUM_FADE_IN / DIMSUM_FADE_OUT override the fade lengths in seconds, for testing.
+    static let fadeIn: TimeInterval = ProcessInfo.processInfo.environment["DIMSUM_FADE_IN"].flatMap(Double.init) ?? 0.2
+    static let fadeOut: TimeInterval = ProcessInfo.processInfo.environment["DIMSUM_FADE_OUT"].flatMap(Double.init) ?? 0.2
     private var shown = false
     private var fadeID = 0 // only the latest fade's completion counts
 
@@ -597,7 +597,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         host.sizingOptions = [.preferredContentSize]
         let window = NSWindow(contentViewController: host)
         window.styleMask = [.titled, .closable]
-        window.title = "showhidden"
+        window.title = "dimsum"
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -608,7 +608,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let main = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Quit showhidden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit dimsum", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         main.addItem(appItem)
         let windowItem = NSMenuItem()
@@ -759,7 +759,7 @@ struct SettingsView: View {
                     Toggle("Open at login", isOn: Binding(get: { model.openAtLogin },
                                                           set: { model.setOpenAtLogin($0) }))
                 } footer: {
-                    Text("showhidden runs in the background. Open it again to show this window.")
+                    Text("dimsum runs in the background. Open it again to show this window.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -787,7 +787,7 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
 guard AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) else {
-    print("showhidden needs Accessibility permission. Grant it, then relaunch.")
+    print("dimsum needs Accessibility permission. Grant it, then relaunch.")
     exit(1)
 }
 

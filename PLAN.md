@@ -1,4 +1,4 @@
-# showhidden — Plan
+# dimsum — Plan
 
 Dim hidden apps in the Dock on macOS 27, where `defaults write com.apple.dock showhidden` no longer works.
 
