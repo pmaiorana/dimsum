@@ -1,8 +1,10 @@
-// ShowHidden: dim hidden apps' Dock icons with click-through overlays.
+// showhidden: dim hidden apps' Dock icons with click-through overlays.
 // Build: swiftc -O POC/ShowHidden.swift -o POC/showhidden
 // Run:   POC/showhidden   (the launching terminal needs Accessibility permission)
 import AppKit
 import ApplicationServices
+import ServiceManagement
+import SwiftUI
 
 // MARK: - Dock accessibility
 
@@ -278,8 +280,9 @@ final class Overlay {
 
 // MARK: - Controller
 
-final class Controller: NSObject, NSMenuDelegate {
-    /// The global mouse watcher makes this app's own menu stutter on hover, so it's off while the menu is open.
+final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    /// The global mouse watcher made this app's own menus stutter on hover, so it's off while the
+    /// settings window is in front.
     func startMouseMonitor() {
         guard mouseMonitor == nil else { return }
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
@@ -292,20 +295,62 @@ final class Controller: NSObject, NSMenuDelegate {
         mouseMonitor = nil
     }
 
-    func menuWillOpen(_ menu: NSMenu) { stopMouseMonitor() }
+    /// While this app is in front the global monitor sees no events, so poll the cursor instead.
+    /// A plain timer doesn't fire during pop-up menu tracking, so it can't make the menus stutter.
+    var cursorPoll: Timer?
 
-    func menuDidClose(_ menu: NSMenu) {
+    func windowDidBecomeKey(_ notification: Notification) {
+        stopMouseMonitor()
+        cursorPoll?.invalidate()
+        cursorPoll = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.mouseMoved() }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        cursorPoll?.invalidate()
+        cursorPoll = nil
         startMouseMonitor()
-        mouseMoved() // catch up on where the cursor went while the menu was open
+        mouseMoved() // catch up on where the cursor went while the window was in front
+    }
+
+    /// Opening the app again while it's running shows the settings window.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSettings()
+        return false
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Open at login is on by default: register once, so turning it off later sticks.
+        if !UserDefaults.standard.bool(forKey: "loginDefaultApplied") {
+            UserDefaults.standard.set(true, forKey: "loginDefaultApplied")
+            setLaunchAtLogin(true)
+        }
+        start()
+        // Opened by the person: show settings. Started at login: stay in the background.
+        if !launchedAtLogin() { showSettings() }
+    }
+
+    /// The launch event says whether macOS opened the app as a login item.
+    func launchedAtLogin() -> Bool {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        return event?.eventID == AEEventID(kAEOpenApplication)
+            && event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+    }
+
+    /// The Dock icon and menus show only while the settings window is open.
+    func windowWillClose(_ notification: Notification) {
+        // Removing our own Dock icon makes the Dock resize, with no launch or quit event to say so.
+        dockWillAnimate(reason: "settings closed")
+        NSApp.setActivationPolicy(.accessory)
     }
 
     var overlays: [URL: Overlay] = [:]
     var timer: Timer?
-    let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    var settingsWindow: NSWindow?
     var enabled = true
 
     // Magnification: overlays hide while the cursor is over the Dock, and come back once icons stop moving.
     var hoverRect: NSRect? // Cocoa coordinates; Dock area plus room for magnified icons
+    var enterRect: NSRect? // Cocoa coordinates; unmagnified Dock area plus the approach margin
     /// Which screen edge the Dock is on, from its frame (not the saved preference, which can be stale).
     enum Edge { case bottom, left, right }
     var edge: Edge = .bottom
@@ -324,15 +369,16 @@ final class Controller: NSObject, NSMenuDelegate {
     static let backstopInterval: TimeInterval = 5
 
     func start() {
-        statusItem.button?.image = NSImage(systemSymbolName: "dock.rectangle", accessibilityDescription: "ShowHidden")
-        buildMenu()
-
         let nc = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
-                     NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                      NSWorkspace.didActivateApplicationNotification] {
             nc.addObserver(self, selector: #selector(refresh), name: name, object: nil)
         }
+        // The Dock starts animating when a launch begins, well before "did launch" arrives.
+        for name in [NSWorkspace.willLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            nc.addObserver(self, selector: #selector(appLaunchedOrQuit(_:)), name: name, object: nil)
+        }
+        nc.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refresh),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         startMouseMonitor()
@@ -375,9 +421,15 @@ final class Controller: NSObject, NSMenuDelegate {
         }
         guard let pid = DockAX.dockPID, let list = DockAX.list() else { observedPID = 0; return }
         observedPID = pid
-        let callback: AXObserverCallback = { _, _, _, refcon in
+        let callback: AXObserverCallback = { _, _, name, refcon in
             guard let refcon else { return }
-            Unmanaged<Controller>.fromOpaque(refcon).takeUnretainedValue().scheduleRefresh()
+            let controller = Unmanaged<Controller>.fromOpaque(refcon).takeUnretainedValue()
+            // An item added means the Dock is about to slide and resize its icons.
+            if (name as String) == kAXCreatedNotification {
+                controller.dockWillAnimate(reason: "dock item added")
+            } else {
+                controller.scheduleRefresh()
+            }
         }
         var observer: AXObserver?
         guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return }
@@ -401,7 +453,9 @@ final class Controller: NSObject, NSMenuDelegate {
 
     func mouseMoved() {
         mouseEventCount += 1
-        let over = hoverRect?.contains(NSEvent.mouseLocation) ?? false
+        // Enter on the smaller area (unmagnified Dock), leave on the larger one (magnified Dock),
+        // so the trigger strip above an idle Dock stays small.
+        let over = (hovering ? hoverRect : enterRect)?.contains(NSEvent.mouseLocation) ?? false
         guard over != hovering else { return }
         log("hover \(over) mouse=\(NSEvent.mouseLocation) rect=\(String(describing: hoverRect))")
         hovering = over
@@ -434,18 +488,51 @@ final class Controller: NSObject, NSMenuDelegate {
         }
     }
 
+    /// An app with a Dock icon launching or quitting makes the Dock slide and resize its icons for
+    /// about half a second (measured: ~0.35 s on launch, ~0.6 s on quit). Fade out, wait for the
+    /// icons to stop, then fade back in at the final positions.
+    @objc func appLaunchedOrQuit(_ note: Notification) {
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        // Background apps don't appear in the Dock; nothing moves. (At "will launch" the policy
+        // may not be known yet, so only rule out apps that are known not to be regular.)
+        if let app, app.activationPolicy != .regular, note.name != NSWorkspace.willLaunchApplicationNotification {
+            return refresh()
+        }
+        dockWillAnimate(reason: "\(app?.localizedName ?? "?") \(note.name.rawValue)")
+    }
+
+    func dockWillAnimate(reason: String) {
+        guard !overlays.isEmpty, !hovering else { return }
+        log("dock animating: \(reason)")
+        settleTimer?.invalidate()
+        settleTimer = nil
+        for o in overlays.values { o.hide() }
+        // The animation can start a moment after the notification, so wait at least 0.25 s and
+        // require ~0.1 s without movement. Overlays follow their icons while they fade out.
+        waitForDockToSettle(minimumWait: 0.25, stableFrames: 6, timeout: 1.5, followDuringFade: true)
+    }
+
     /// After the cursor leaves, the Dock animates back from magnification. Show overlays once
-    /// item frames are unchanged for a few frames in a row (or after a 1 s fallback).
-    func waitForDockToSettle() {
+    /// item frames are unchanged for a few frames in a row (or after a fallback timeout).
+    func waitForDockToSettle(minimumWait: TimeInterval = 0, stableFrames: Int = 2, timeout: TimeInterval = 1,
+                             followDuringFade: Bool = false) {
         var last: [CGRect] = []
         var stableCount = 0
         let started = Date()
         settleTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] t in
             guard let self else { return t.invalidate() }
-            let frames = DockAX.appItems().items.map(\.frame)
+            let (list, items) = DockAX.appItems()
+            if followDuringFade, Date().timeIntervalSince(started) < Overlay.fadeOut + 0.05,
+               let list, let primary = NSScreen.screens.first {
+                for item in items {
+                    self.overlays[item.url]?.place(self.iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height))
+                }
+            }
+            let frames = items.map(\.frame)
             stableCount = frames == last ? stableCount + 1 : 0
             last = frames
-            if stableCount >= 2 || Date().timeIntervalSince(started) > 1 {
+            let elapsed = Date().timeIntervalSince(started)
+            if (stableCount >= stableFrames && elapsed >= minimumWait) || elapsed > timeout {
                 t.invalidate()
                 self.settleTimer = nil
                 self.refresh()
@@ -457,11 +544,11 @@ final class Controller: NSObject, NSMenuDelegate {
     /// magnification starts moving icons (a fast cursor can otherwise catch overlays out of place).
     static let approachMargin: CGFloat = 35
 
-    /// The Dock's unmagnified frame, grown toward the screen centre by the extra size of magnified icons
-    /// plus the approach margin.
-    func makeHoverRect(list: CGRect, primaryHeight: CGFloat) -> NSRect {
+    /// The Dock's unmagnified frame, grown toward the screen centre by the approach margin, plus the
+    /// extra size of magnified icons when `magnified` is true.
+    func makeHoverRect(list: CGRect, primaryHeight: CGFloat, magnified: Bool) -> NSRect {
         var r = NSRect(x: list.minX, y: primaryHeight - list.maxY, width: list.width, height: list.height)
-        let grow = max(Settings.largeSize - Settings.tileSize, 0) + Self.approachMargin
+        let grow = (magnified ? max(Settings.largeSize - Settings.tileSize, 0) : 0) + Self.approachMargin
         switch edge {
         case .left: r.size.width += grow
         case .right: r.origin.x -= grow; r.size.width += grow
@@ -476,42 +563,71 @@ final class Controller: NSObject, NSMenuDelegate {
             case .right: r.size.width = screen.maxX - r.minX
             case .bottom: r.size.height += r.minY - screen.minY; r.origin.y = screen.minY
             }
+            // A magnified Dock is also longer than the unmagnified one (~58 pt past each end, measured),
+            // so the leave area runs the full length of the screen edge.
+            if magnified {
+                switch edge {
+                case .left, .right: r.origin.y = screen.minY; r.size.height = screen.height
+                case .bottom: r.origin.x = screen.minX; r.size.width = screen.width
+                }
+            }
         }
         return r
     }
 
-    func buildMenu() {
-        let menu = NSMenu()
-        menu.delegate = self
-        let toggle = NSMenuItem(title: "Dim Hidden Apps", action: #selector(toggleEnabled), keyEquivalent: "")
-        toggle.target = self
-        toggle.state = enabled ? .on : .off
-        menu.addItem(toggle)
-        menu.addItem(.separator())
-        for pct in [30, 40, 50, 60, 70] {
-            let item = NSMenuItem(title: "Dim \(pct)%", action: #selector(setOpacity(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = pct
-            item.state = Int((Settings.opacity * 100).rounded()) == pct ? .on : .off
-            menu.addItem(item)
+    // MARK: Settings window
+
+    lazy var settingsModel = SettingsModel(controller: self)
+
+    func showSettings() {
+        // A Dock icon and menus (for ⌘W and ⌘Q) only while the window is open.
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.mainMenu = makeMainMenu()
         }
-        menu.addItem(.separator())
-        for (name, white) in [("Tint: Dark", 0.15), ("Tint: Mid Grey", 0.36), ("Tint: Light", 0.9)] {
-            let item = NSMenuItem(title: name, action: #selector(setTint(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = Int(white * 100)
-            item.state = Int((Settings.tintWhite * 100).rounded()) == item.tag ? .on : .off
-            menu.addItem(item)
-        }
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit ShowHidden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        statusItem.menu = menu
+        if settingsWindow == nil { settingsWindow = makeSettingsWindow() }
+        settingsModel.reload()
+        NSApp.activate()
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        settingsWindow?.orderFrontRegardless() // in front even if macOS declines to activate the app
     }
 
-    @objc func toggleEnabled() { enabled.toggle(); buildMenu(); refresh() }
-    @objc func setOpacity(_ sender: NSMenuItem) { Settings.opacity = CGFloat(sender.tag) / 100; buildMenu(); refresh() }
+    func makeSettingsWindow() -> NSWindow {
+        let host = NSHostingController(rootView: SettingsView(model: settingsModel))
+        host.sizingOptions = [.preferredContentSize]
+        let window = NSWindow(contentViewController: host)
+        window.styleMask = [.titled, .closable]
+        window.title = "showhidden"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+        return window
+    }
 
-    @objc func setTint(_ sender: NSMenuItem) { Settings.tintWhite = CGFloat(sender.tag) / 100; buildMenu(); refresh() }
+    func makeMainMenu() -> NSMenu {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit showhidden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = windowMenu
+        main.addItem(windowItem)
+        return main
+    }
+
+    func closeSettings() { settingsWindow?.performClose(nil) }
+
+    func setLaunchAtLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            log("login item: \(error)")
+        }
+    }
 
     /// Dock background, roughly. The overlay blends the icon toward it, like the old translucent look.
     /// The Dock's colour follows the wallpaper, not light/dark mode, so it's a manual setting for now.
@@ -534,7 +650,8 @@ final class Controller: NSObject, NSMenuDelegate {
         elements = Dictionary(items.filter { hidden.contains($0.url) }.map { ($0.url, $0.element) }, uniquingKeysWith: { a, _ in a })
         if let list { edge = Self.edge(of: list, primary: primary.frame) }
         // Hide-on-hover is only needed when magnification moves icons around.
-        hoverRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height) : nil }
+        hoverRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: true) : nil }
+        enterRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: false) : nil }
         // Dock auto-hidden or off-screen: hide overlays.
         let primaryAX = CGRect(origin: .zero, size: primary.frame.size)
         let allScreensAX = NSScreen.screens.reduce(CGRect.null) { acc, s in
@@ -594,16 +711,86 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 }
 
+// MARK: - Settings view
+
+final class SettingsModel: ObservableObject {
+    unowned let controller: Controller
+    @Published var enabled = true { didSet { controller.enabled = enabled; controller.refresh() } }
+    @Published var opacity = 50 { didSet { Settings.opacity = CGFloat(opacity) / 100; controller.refresh() } }
+    @Published var tint = 36 { didSet { Settings.tintWhite = CGFloat(tint) / 100; controller.refresh() } }
+    @Published var openAtLogin = false
+
+    init(controller: Controller) { self.controller = controller }
+
+    /// Picks up the current values each time the window opens.
+    func reload() {
+        enabled = controller.enabled
+        opacity = Int((Settings.opacity * 100).rounded())
+        tint = Int((Settings.tintWhite * 100).rounded())
+        openAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    func setOpenAtLogin(_ on: Bool) {
+        controller.setLaunchAtLogin(on)
+        openAtLogin = SMAppService.mainApp.status == .enabled
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    Toggle("Enabled", isOn: $model.enabled)
+                    Picker("Opacity", selection: $model.opacity) {
+                        ForEach([30, 40, 50, 60, 70], id: \.self) { Text("\($0)%").tag($0) }
+                    }
+                    .disabled(!model.enabled)
+                    Picker("Tint", selection: $model.tint) {
+                        Text("Dark").tag(15)
+                        Text("Default").tag(36)
+                        Text("Light").tag(90)
+                    }
+                    .disabled(!model.enabled)
+                }
+                Section {
+                    Toggle("Open at login", isOn: Binding(get: { model.openAtLogin },
+                                                          set: { model.setOpenAtLogin($0) }))
+                } footer: {
+                    Text("showhidden runs in the background. Open it again to show this window.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+
+            HStack {
+                Button("Quit") { NSApp.terminate(nil) }
+                Spacer()
+                Button("Done") { model.controller.closeSettings() }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 20)
+        }
+        .frame(width: 400)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 // MARK: - Main
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
 guard AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) else {
-    print("ShowHidden needs Accessibility permission. Grant it, then relaunch.")
+    print("showhidden needs Accessibility permission. Grant it, then relaunch.")
     exit(1)
 }
 
 let controller = Controller()
-controller.start()
+app.delegate = controller // starts in applicationDidFinishLaunching
 app.run()
