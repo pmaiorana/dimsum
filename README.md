@@ -14,7 +14,7 @@ It shows at a glance which apps you've hidden with ⌘H. On macOS 27 the setting
 
 ## How it works
 
-showhidden is a small menu bar app. It doesn't change the Dock. It draws a tinted, click-through layer on top of each hidden app's icon.
+showhidden runs in the background. It doesn't change the Dock. It draws a tinted, click-through layer on top of each hidden app's icon.
 
 - It finds hidden apps through `NSWorkspace`.
 - It finds where each icon sits through the Dock's Accessibility interface.
@@ -24,6 +24,7 @@ showhidden is a small menu bar app. It doesn't change the Dock. It draws a tinte
 It also handles:
 
 - **Magnification.** Overlays fade out as the cursor approaches the Dock and fade back in once the icons settle.
+- **Apps joining or leaving the Dock.** When an app launches or quits, the Dock slides and resizes its icons. Overlays fade out and come back once the icons stop moving.
 - **Dock position and size.** Bottom, left and right, plus Docks that shrink to fit the screen.
 - **Badges.** Notification badges are dimmed with the icon.
 
@@ -33,8 +34,6 @@ It also handles:
 - Accessibility permission (System Settings → Privacy & Security → Accessibility)
 
 ## Build and run
-
-Build the app:
 
 ```sh
 POC/build-app.sh [signing identity]
@@ -52,11 +51,15 @@ POC/showhidden
 
 Set `SHOWHIDDEN_LOG=1` to log hover, fade and refresh events to stderr.
 
-## Menu bar options
+## Settings
 
-- **Dim Hidden Apps:** turn dimming on or off.
-- **Dim 30–70%:** how strong the dimming is.
-- **Tint: Dark / Mid Grey / Light:** the overlay colour. Pick the one closest to your Dock's background, which changes with your wallpaper.
+showhidden has no menu bar icon. Open the app to show its settings window; it also appears in the Dock while the window is open. When macOS starts it at login, it stays in the background.
+
+- **Enabled:** turn dimming on or off.
+- **Opacity:** how strong the dimming is, 30–70%.
+- **Tint:** Dark, Default or Light. Pick the one closest to your Dock's background, which changes with your wallpaper.
+- **Open at login:** on by default.
+- **Quit:** stops showhidden. **Done** (or ⌘W) closes the window and leaves it running.
 
 ## Known limitations
 
@@ -68,6 +71,11 @@ Set `SHOWHIDDEN_LOG=1` to log hover, fade and refresh events to stderr.
 
 - `POC/ShowHidden.swift`: the app.
 - `POC/Info.plist`, `POC/build-app.sh`: the app bundle and its build script.
+- `POC/AppIcon.icns`: the app icon, made by `POC/Icon/make-icon.swift`:
+  ```sh
+  swift POC/Icon/make-icon.swift /tmp/AppIcon.iconset
+  iconutil -c icns /tmp/AppIcon.iconset -o POC/AppIcon.icns
+  ```
 - `Spike/dock-ax.swift`: the first test, which prints the Dock's Accessibility tree to check that icon positions are available.
 - `Spike/dock-notifications.swift`: lists which Accessibility notifications the Dock sends. Only items added and removed, selection and focus, so showhidden still checks the Dock twice a second.
 - `PLAN.md`: the original plan.
