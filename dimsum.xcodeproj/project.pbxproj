@@ -1,0 +1,245 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		D1A000000000000000000101 /* Dimsum.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A000000000000000000001 /* Dimsum.swift */; };
+		D1A000000000000000000102 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = D1A000000000000000000003 /* AppIcon.icns */; };
+		D1A000000000000000000103 /* Sparkle.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D1A000000000000000000004 /* Sparkle.framework */; };
+		D1A000000000000000000104 /* Sparkle.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = D1A000000000000000000004 /* Sparkle.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		D1A000000000000000000204 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				D1A000000000000000000104 /* Sparkle.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		D1A000000000000000000001 /* Dimsum.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dimsum.swift; sourceTree = "<group>"; };
+		D1A000000000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		D1A000000000000000000003 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
+		D1A000000000000000000004 /* Sparkle.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; path = "Vendor/Sparkle-2.10.1/Sparkle.framework"; sourceTree = "<group>"; };
+		D1A000000000000000000005 /* dimsum.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = dimsum.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		D1A000000000000000000203 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D1A000000000000000000103 /* Sparkle.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		D1A000000000000000000301 = {
+			isa = PBXGroup;
+			children = (
+				D1A000000000000000000302 /* POC */,
+				D1A000000000000000000303 /* Frameworks */,
+				D1A000000000000000000304 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		D1A000000000000000000302 /* POC */ = {
+			isa = PBXGroup;
+			children = (
+				D1A000000000000000000001 /* Dimsum.swift */,
+				D1A000000000000000000002 /* Info.plist */,
+				D1A000000000000000000003 /* AppIcon.icns */,
+			);
+			path = POC;
+			sourceTree = "<group>";
+		};
+		D1A000000000000000000303 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				D1A000000000000000000004 /* Sparkle.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		D1A000000000000000000304 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				D1A000000000000000000005 /* dimsum.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		D1A000000000000000000401 /* dimsum */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D1A000000000000000000602 /* Build configuration list for PBXNativeTarget "dimsum" */;
+			buildPhases = (
+				D1A000000000000000000201 /* Sources */,
+				D1A000000000000000000203 /* Frameworks */,
+				D1A000000000000000000202 /* Resources */,
+				D1A000000000000000000204 /* Embed Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = dimsum;
+			productName = dimsum;
+			productReference = D1A000000000000000000005 /* dimsum.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		D1A000000000000000000501 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					D1A000000000000000000401 = {
+						CreatedOnToolsVersion = 27.2;
+					};
+				};
+			};
+			buildConfigurationList = D1A000000000000000000601 /* Build configuration list for PBXProject "dimsum" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = D1A000000000000000000301;
+			minimizedProjectReferenceProxies = 1;
+			productRefGroup = D1A000000000000000000304 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				D1A000000000000000000401 /* dimsum */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		D1A000000000000000000202 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D1A000000000000000000102 /* AppIcon.icns in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		D1A000000000000000000201 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D1A000000000000000000101 /* Dimsum.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		D1A000000000000000000701 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		D1A000000000000000000702 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+			};
+			name = Release;
+		};
+		D1A000000000000000000703 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				DEVELOPMENT_TEAM = 84HBFJDM48;
+				ENABLE_HARDENED_RUNTIME = YES;
+				FRAMEWORK_SEARCH_PATHS = "$(PROJECT_DIR)/Vendor/Sparkle-2.10.1";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = POC/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.pmaiorana.dimsum;
+				PRODUCT_NAME = dimsum;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		D1A000000000000000000704 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				DEVELOPMENT_TEAM = 84HBFJDM48;
+				ENABLE_HARDENED_RUNTIME = YES;
+				FRAMEWORK_SEARCH_PATHS = "$(PROJECT_DIR)/Vendor/Sparkle-2.10.1";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = POC/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.pmaiorana.dimsum;
+				PRODUCT_NAME = dimsum;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		D1A000000000000000000601 /* Build configuration list for PBXProject "dimsum" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D1A000000000000000000701 /* Debug */,
+				D1A000000000000000000702 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D1A000000000000000000602 /* Build configuration list for PBXNativeTarget "dimsum" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D1A000000000000000000703 /* Debug */,
+				D1A000000000000000000704 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = D1A000000000000000000501 /* Project object */;
+}

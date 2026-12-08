@@ -822,14 +822,23 @@ struct SettingsView: View {
 
 // MARK: - Main
 
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
+@main
+enum Main {
+    // NSApplication holds its delegate weakly, so keep the controller alive here.
+    static var controller: Controller?
 
-guard AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) else {
-    print("dimsum needs Accessibility permission. Grant it, then relaunch.")
-    exit(1)
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        guard AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) else {
+            print("dimsum needs Accessibility permission. Grant it, then relaunch.")
+            exit(1)
+        }
+
+        let controller = Controller()
+        Main.controller = controller
+        app.delegate = controller // starts in applicationDidFinishLaunching
+        app.run()
+    }
 }
-
-let controller = Controller()
-app.delegate = controller // starts in applicationDidFinishLaunching
-app.run()

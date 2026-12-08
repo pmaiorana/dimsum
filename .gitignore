@@ -4,3 +4,6 @@ build/
 Vendor/
 
 .DS_Store
+
+# Xcode per-user state
+xcuserdata/

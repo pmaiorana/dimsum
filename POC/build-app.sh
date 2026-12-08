@@ -18,7 +18,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Framewor
 cp "$root/POC/Info.plist" "$app/Contents/Info.plist"
 cp "$root/POC/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 ditto "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
-swiftc -O -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+swiftc -O -parse-as-library -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     "$root/POC/Dimsum.swift" -o "$app/Contents/MacOS/dimsum"
 
 # Sign Sparkle's helpers inside out, then the framework, then the app (Sparkle's documented order).

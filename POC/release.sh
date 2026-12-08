@@ -1,17 +1,19 @@
 #!/bin/sh
 # Builds, notarizes and publishes a dimsum release, then updates appcast.xml so Sparkle sees it.
-# Usage: POC/release.sh <version> "<Developer ID Application identity or SHA-1>"
+# Usage: POC/release.sh <version>
+#
+# Signing and notarization go through the Apple account signed in to Xcode (Settings → Accounts),
+# the same as Organizer's Direct Distribution. Apple holds the Developer ID certificate, so none
+# is needed in the keychain, and no notarytool credentials either.
 #
 # One-time setup:
-#   - A "Developer ID Application" certificate in your keychain.
-#   - Notarization credentials saved as a keychain profile named dimsum-notary:
-#       xcrun notarytool store-credentials dimsum-notary --apple-id <apple id> --team-id <team id>
+#   - Xcode signed in to an account on team 84HBFJDM48.
 #   - Sparkle's private signing key in your login Keychain (made by Vendor/Sparkle-*/bin/generate_keys).
+#   - gh signed in with push access to pmaiorana/dimsum.
 set -e
 version="$1"
-identity="$2"
-if [ -z "$version" ] || [ -z "$identity" ]; then
-    echo "Usage: POC/release.sh <version> \"<Developer ID Application identity>\"" >&2
+if [ -z "$version" ]; then
+    echo "Usage: POC/release.sh <version>" >&2
     exit 1
 fi
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,28 +25,32 @@ repo="pmaiorana/dimsum"
 build=$(( $(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist") + 1 ))
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" -c "Set :CFBundleVersion $build" "$plist"
 
-DIMSUM_RELEASE=1 "$root/POC/build-app.sh" "$identity"
-
 out="$root/build/release/$version"
 rm -rf "$out"
 mkdir -p "$out"
-zip="$out/dimsum-$version.zip"
+archive="$out/dimsum.xcarchive"
 
-# Notarize, staple the ticket to the app, then zip the stapled app for distribution.
-ditto -c -k --keepParent "$root/build/dimsum.app" "$zip"
-xcrun notarytool submit "$zip" --keychain-profile dimsum-notary --wait
-xcrun stapler staple "$root/build/dimsum.app"
-rm "$zip"
-ditto -c -k --keepParent "$root/build/dimsum.app" "$zip"
+# Archive, upload to Apple for notarization, then wait for the notarized, stapled app.
+xcodebuild -project "$root/dimsum.xcodeproj" -scheme dimsum -configuration Release \
+    -destination "generic/platform=macOS" -archivePath "$archive" -allowProvisioningUpdates archive -quiet
+xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$root/POC/ExportOptions.plist" \
+    -exportPath "$out/upload" -allowProvisioningUpdates
+"$root/POC/wait-notarized.sh" "$archive" "$out/notarized"
+
+app="$out/notarized/dimsum.app"
+xcrun stapler validate "$app"
+zip="$out/feed/dimsum-$version.zip"
+mkdir -p "$out/feed"
+ditto -c -k --keepParent "$app" "$zip"
 
 # Appcast: start from the published one so older entries are kept, add this release,
 # and sign it with the key in the Keychain.
-[ -f "$root/appcast.xml" ] && cp "$root/appcast.xml" "$out/appcast.xml"
-"$sparkle/bin/generate_appcast" --download-url-prefix "https://github.com/$repo/releases/download/v$version/" "$out"
+[ -f "$root/appcast.xml" ] && cp "$root/appcast.xml" "$out/feed/appcast.xml"
+"$sparkle/bin/generate_appcast" --download-url-prefix "https://github.com/$repo/releases/download/v$version/" "$out/feed"
 
 # Publish the download first, so the appcast never points at a missing file.
 gh release create "v$version" "$zip" --repo "$repo" --title "dimsum $version" --generate-notes
-cp "$out/appcast.xml" "$root/appcast.xml"
+cp "$out/feed/appcast.xml" "$root/appcast.xml"
 git -C "$root" add POC/Info.plist appcast.xml
 git -C "$root" commit -m "Release $version"
 git -C "$root" push

@@ -45,7 +45,7 @@ The build script downloads the pinned Sparkle release into `Vendor/` (not commit
 For quick testing you can also build and run a bare binary, which uses the terminal's Accessibility permission:
 
 ```sh
-swiftc -O POC/Dimsum.swift -o POC/dimsum
+swiftc -O -parse-as-library POC/Dimsum.swift -o POC/dimsum
 POC/dimsum
 ```
 
@@ -55,13 +55,13 @@ Set `DIMSUM_LOG=1` to log hover, fade and refresh events to stderr.
 
 dimsum updates itself with [Sparkle](https://sparkle-project.org). It checks `appcast.xml` in this repo once a day; each version's download is attached to a GitHub Release. Every update is signed with a private key kept in the maintainer's login Keychain, and the app checks it against `SUPublicEDKey` in `Info.plist`.
 
-To publish a release (needs a Developer ID Application certificate and notarization credentials; see the top of the script):
+To publish a release:
 
 ```sh
-POC/release.sh <version> "<Developer ID Application identity>"
+POC/release.sh <version>
 ```
 
-It builds, notarizes and staples the app, zips it, adds it to `appcast.xml`, publishes the GitHub Release, and commits and pushes the appcast.
+It archives `dimsum.xcodeproj`, signs it with Developer ID and notarizes it through the Apple account signed in to Xcode (the same as Organizer's Direct Distribution, so no local certificate or notarytool credentials are needed), staples the app, zips it, adds it to `appcast.xml`, publishes the GitHub Release, and commits and pushes the appcast.
 
 To test an update without publishing, serve a test appcast locally and launch with `DIMSUM_FEED_URL`:
 
@@ -91,6 +91,7 @@ dimsum has no menu bar icon. Open the app to show its settings window; it also a
 - `POC/Dimsum.swift`: the app.
 - `POC/Info.plist`, `POC/build-app.sh`: the app bundle and its build script.
 - `POC/fetch-sparkle.sh`: downloads the pinned Sparkle release. `POC/release.sh`: publishes a release.
+- `dimsum.xcodeproj`, `POC/ExportOptions.plist`, `POC/wait-notarized.sh`: the Xcode project and export settings used for releases, and a helper that waits for Apple's notarization.
 - `appcast.xml` (once the first release is out): the update feed Sparkle reads.
 - `POC/AppIcon.icns`: the app icon. Its sources are in `POC/Icon/`: `DimSum.svg`, a 1024 px PNG, and an `AppIcon.appiconset` for an Xcode asset catalog.
 - `Spike/dock-ax.swift`: the first test, which prints the Dock's Accessibility tree to check that icon positions are available.
