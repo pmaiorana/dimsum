@@ -410,7 +410,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // Badges change without notice: read just the dimmed apps' badges.
         for (url, el) in elements {
-            overlays[url]?.setBadge(DockAX.badge(el))
+            overlays[url]?.setBadge(resolvedBadge(url: url, reported: DockAX.badge(el)))
         }
     }
 
@@ -520,9 +520,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                              followDuringFade: Bool = false) {
         var last: [CGRect] = []
         var stableCount = 0
+        var tick = 0
         let started = Date()
         settleTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] t in
             guard let self else { return t.invalidate() }
+            // Past the timeout the Dock is still magnified (e.g. frozen mid-drag): check less often.
+            tick += 1
+            if Date().timeIntervalSince(started) > timeout, tick % 6 != 0 { return }
             let (list, items) = DockAX.appItems()
             if followDuringFade, Date().timeIntervalSince(started) < Overlay.fadeOut + 0.05,
                let list, let primary = NSScreen.screens.first {
@@ -534,12 +538,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stableCount = frames == last ? stableCount + 1 : 0
             last = frames
             let elapsed = Date().timeIntervalSince(started)
+            // Never show over a magnified Dock: dragging an icon out freezes it magnified, and the
+            // icons stop moving while still enlarged and raised.
+            guard self.dockAtRest(items) else { return }
             if (stableCount >= stableFrames && elapsed >= minimumWait) || elapsed > timeout {
                 t.invalidate()
                 self.settleTimer = nil
                 self.refresh()
             }
         }
+    }
+
+    /// Unmagnified, every app item has the same length along the Dock; magnified, they differ.
+    func dockAtRest(_ items: [DockIcon]) -> Bool {
+        let lengths = items.map { edge == .bottom ? $0.frame.width : $0.frame.height }
+        guard let lo = lengths.min(), let hi = lengths.max() else { return true }
+        return hi - lo <= 1
     }
 
     /// Extra margin outside the Dock where fading starts, so the fade is mostly done before
@@ -673,6 +687,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let list, allScreensAX.intersection(list).height >= list.height * 0.9 || primaryAX.contains(list) else {
             return removeAll()
         }
+        // Dock still magnified (e.g. an icon is being dragged out): wait until it shrinks back.
+        if !dockAtRest(items) {
+            for o in overlays.values { o.hide() }
+            return waitForDockToSettle()
+        }
 
         let tint = tint()
         var seen = Set<URL>()
@@ -680,12 +699,31 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             seen.insert(item.url)
             let overlay = overlays[item.url] ?? Overlay(url: item.url)
             overlays[item.url] = overlay
-            overlay.update(frame: iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height), tint: tint, badge: item.badge)
+            overlay.update(frame: iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height), tint: tint,
+                           badge: resolvedBadge(url: item.url, reported: item.badge))
         }
         for (url, overlay) in overlays where !seen.contains(url) {
             overlays[url] = nil
             overlay.hide()
         }
+        // Forget badges of apps no longer dimmed.
+        knownBadges = knownBadges.filter { seen.contains($0.key) }
+    }
+
+    /// Last badge each dimmed app's Dock item reported.
+    var knownBadges: [URL: String] = [:]
+
+    /// After an icon is dragged out of the Dock and dropped back, the Dock can stop reporting the
+    /// badge it still draws, at the drop or some time later. So while an app stays hidden, a missing
+    /// badge is ignored and the last one reported is kept; it's forgotten when the app is unhidden.
+    /// If the badge really clears meanwhile, the leftover dimmed circle sits on the Dock background,
+    /// which the tint is chosen to match.
+    func resolvedBadge(url: URL, reported: String?) -> String? {
+        if let reported {
+            knownBadges[url] = reported
+            return reported
+        }
+        return knownBadges[url]
     }
 
     /// A wide Dock list is at the bottom; a tall one is on the side nearer its centre.
@@ -720,6 +758,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for o in overlays.values { o.hide() }
         overlays.removeAll()
         elements.removeAll()
+        knownBadges.removeAll()
     }
 }
 
