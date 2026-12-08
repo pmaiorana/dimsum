@@ -48,8 +48,12 @@ ditto -c -k --keepParent "$app" "$zip"
 [ -f "$root/appcast.xml" ] && cp "$root/appcast.xml" "$out/feed/appcast.xml"
 "$sparkle/bin/generate_appcast" --download-url-prefix "https://github.com/$repo/releases/download/v$version/" "$out/feed"
 
-# Publish the download first, so the appcast never points at a missing file.
-gh release create "v$version" "$zip" --repo "$repo" --title "dimsum $version" --generate-notes
+# Publish the download first, so the appcast never points at a missing file. Also attach an
+# unversioned copy, so https://github.com/$repo/releases/latest/download/dimsum.zip always
+# serves the newest release (the website's download button links there).
+latest="$out/dimsum.zip"
+cp "$zip" "$latest"
+gh release create "v$version" "$zip" "$latest" --repo "$repo" --title "dimsum $version" --generate-notes
 cp "$out/feed/appcast.xml" "$root/appcast.xml"
 git -C "$root" add POC/Info.plist appcast.xml
 git -C "$root" commit -m "Release $version"
