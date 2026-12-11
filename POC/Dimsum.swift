@@ -121,6 +121,8 @@ enum Settings {
     static var tileSize: CGFloat { dock("tilesize") as? CGFloat ?? 48 }
     static var magnifies: Bool { dock("magnification") as? Bool ?? false }
     static var largeSize: CGFloat { dock("largesize") as? CGFloat ?? 128 }
+    /// "Minimize windows into application icon": minimized windows get no Dock tiles of their own.
+    static var minimizesIntoApp: Bool { dock("minimize-to-application") as? Bool ?? false }
 
     private static func dock(_ key: String) -> Any? {
         UserDefaults(suiteName: "com.apple.dock")?.object(forKey: key)
@@ -377,10 +379,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func start() {
         let nc = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
-                     NSWorkspace.didActivateApplicationNotification] {
+        for name in [NSWorkspace.didUnhideApplicationNotification, NSWorkspace.didActivateApplicationNotification] {
             nc.addObserver(self, selector: #selector(refresh), name: name, object: nil)
         }
+        nc.addObserver(self, selector: #selector(appHid(_:)), name: NSWorkspace.didHideApplicationNotification, object: nil)
         // The Dock starts animating when a launch begins, well before "did launch" arrives.
         for name in [NSWorkspace.willLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             nc.addObserver(self, selector: #selector(appLaunchedOrQuit(_:)), name: name, object: nil)
@@ -508,8 +510,24 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dockWillAnimate(reason: "\(app?.localizedName ?? "?") \(note.name.rawValue)")
     }
 
-    func dockWillAnimate(reason: String) {
-        guard !overlays.isEmpty, !hovering else { return }
+    /// Hiding an app takes its minimized windows out of the Dock, which then slides and resizes like
+    /// a quit. Wait for that before showing the new overlay.
+    @objc func appHid(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              !Settings.minimizesIntoApp, Self.hasMinimizedWindows(app.processIdentifier) else { return refresh() }
+        dockWillAnimate(reason: "\(app.localizedName ?? "?") hidden with minimized windows", evenWithoutOverlays: true)
+    }
+
+    static func hasMinimizedWindows(_ pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25) // don't stall on an unresponsive app
+        let windows = DockAX.attr(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        return windows.contains { DockAX.attr($0, kAXMinimizedAttribute) as? Bool == true }
+    }
+
+    /// `evenWithoutOverlays`: also hold back an overlay that's about to appear.
+    func dockWillAnimate(reason: String, evenWithoutOverlays: Bool = false) {
+        guard evenWithoutOverlays || !overlays.isEmpty, !hovering else { return }
         log("dock animating: \(reason)")
         settleTimer?.invalidate()
         settleTimer = nil
