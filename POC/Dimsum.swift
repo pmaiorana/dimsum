@@ -202,13 +202,16 @@ final class OverlayView: NSView {
     }
 }
 
-final class Overlay {
-    let panel: NSPanel
-    let view = OverlayView()
-    let url: URL
+/// The one window all overlays are drawn in: a click-through strip along the Dock's screen edge.
+/// It stays put and the overlays move inside it. Mission Control animates every window move, so
+/// with a window per icon the dimming slid into place behind the icons.
+final class OverlayStrip {
+    static let shared = OverlayStrip()
+    private let panel: NSPanel
+    private let container = NSView()
+    var origin: NSPoint { panel.frame.origin }
 
-    init(url: URL) {
-        self.url = url
+    private init() {
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: true)
         panel.isOpaque = false
@@ -217,7 +220,33 @@ final class Overlay {
         panel.ignoresMouseEvents = true
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-        panel.contentView = view
+        container.wantsLayer = true
+        panel.contentView = container
+    }
+
+    /// Only changes when the Dock changes screen, edge or size settings.
+    func setFrame(_ frame: NSRect) {
+        if panel.frame != frame { panel.setFrame(frame, display: false) }
+    }
+
+    func add(_ view: NSView) {
+        container.addSubview(view)
+        if !panel.isVisible { panel.orderFrontRegardless() }
+    }
+
+    /// The window is on screen only while it has something to show.
+    func remove(_ view: NSView) {
+        view.removeFromSuperview()
+        if container.subviews.isEmpty { panel.orderOut(nil) }
+    }
+}
+
+final class Overlay {
+    let view = OverlayView()
+    let url: URL
+
+    init(url: URL) {
+        self.url = url
         // Fades run on the view's layer with Core Animation, not on the window's alpha: AppKit's window
         // fade mishandles being interrupted (a reversed fade could later finish instantly).
         view.wantsLayer = true
@@ -236,13 +265,16 @@ final class Overlay {
     /// The overhang falls on the Dock background, close in colour to the tint.
     static let bleed: CGFloat = 0.5
 
-    /// Move the overlay to an icon frame (Cocoa coordinates) without changing visibility.
+    private var visible: Bool { view.superview != nil }
+
+    /// Move the overlay to an icon frame (Cocoa screen coordinates) without changing visibility.
     func place(_ iconFrame: NSRect) {
-        let frame = iconFrame.insetBy(dx: -Self.bleed, dy: -Self.bleed)
+        let origin = OverlayStrip.shared.origin
+        let frame = iconFrame.insetBy(dx: -Self.bleed, dy: -Self.bleed).offsetBy(dx: -origin.x, dy: -origin.y)
         let x = frame.minX.rounded(.down), y = frame.minY.rounded(.down)
         let outer = NSRect(x: x, y: y, width: (frame.maxX - x).rounded(.up), height: (frame.maxY - y).rounded(.up))
         let inner = frame.offsetBy(dx: -outer.minX, dy: -outer.minY)
-        if panel.frame != outer { panel.setFrame(outer, display: false) }
+        if view.frame != outer { view.frame = outer }
         if view.iconRect != inner { view.iconRect = inner; view.needsDisplay = true }
     }
 
@@ -261,16 +293,16 @@ final class Overlay {
     /// `instant`: full strength at once, no fade (an app was just hidden).
     func show(instant: Bool = false) {
         guard !shown else { return }
-        log("show \(panel.frame.minX) visible=\(panel.isVisible) opacity=\(opacity) instant=\(instant)")
+        log("show \(view.frame.minX) visible=\(visible) opacity=\(opacity) instant=\(instant)")
         shown = true
         if instant {
             setOpacity(1)
-            if !panel.isVisible { panel.orderFrontRegardless() }
+            if !visible { OverlayStrip.shared.add(view) }
             return
         }
-        if !panel.isVisible {
+        if !visible {
             setOpacity(0)
-            panel.orderFrontRegardless()
+            OverlayStrip.shared.add(view)
         }
         // Ease in-out: ease-out jumps a third of the way in the first frame and reads as instant.
         fade(to: 1, duration: Self.fadeIn, timing: CAMediaTimingFunction(name: .easeInEaseOut))
@@ -285,14 +317,14 @@ final class Overlay {
 
     func hide(then done: (() -> Void)? = nil) {
         guard shown else { done?(); return }
-        log("hide \(panel.frame.minX) opacity=\(opacity)")
+        log("hide \(view.frame.minX) opacity=\(opacity)")
         shown = false
         // Strong capture: a removed overlay must live until its fade finishes.
         // Drop most of the dimming in the first few frames (so a misplaced overlay is faint),
         // then a soft tail so it still reads as a fade.
         fade(to: 0, duration: Self.fadeOut, timing: CAMediaTimingFunction(controlPoints: 0.05, 0.7, 0.35, 1)) { [self] in
             guard !self.shown else { return }
-            self.panel.orderOut(nil)
+            OverlayStrip.shared.remove(self.view)
             done?()
         }
     }
@@ -300,7 +332,7 @@ final class Overlay {
     func hideNow() {
         shown = false
         setOpacity(0)
-        panel.orderOut(nil)
+        OverlayStrip.shared.remove(view)
     }
 
     /// Set opacity immediately, cancelling any fade.
@@ -766,6 +798,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// The full screen edge the Dock is on, deep enough for magnified icons.
+    func stripFrame(list: CGRect, primaryHeight: CGFloat) -> NSRect {
+        let dock = NSRect(x: list.minX, y: primaryHeight - list.maxY, width: list.width, height: list.height)
+        let centre = NSPoint(x: dock.midX, y: dock.midY)
+        let screen = (NSScreen.screens.first { $0.frame.contains(centre) } ?? NSScreen.screens[0]).frame
+        let depth = (max(Settings.tileSize, Settings.largeSize) + 60).rounded(.up)
+        switch edge {
+        case .left: return NSRect(x: screen.minX, y: screen.minY, width: depth, height: screen.height)
+        case .right: return NSRect(x: screen.maxX - depth, y: screen.minY, width: depth, height: screen.height)
+        case .bottom: return NSRect(x: screen.minX, y: screen.minY, width: screen.width, height: depth)
+        }
+    }
+
     /// Unmagnified, every app item has the same length along the Dock; magnified, they differ.
     func dockAtRest(_ items: [DockIcon]) -> Bool {
         let lengths = items.map { edge == .bottom ? $0.frame.width : $0.frame.height }
@@ -933,6 +978,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return waitForDockToSettle()
         }
 
+        OverlayStrip.shared.setFrame(stripFrame(list: list, primaryHeight: primary.frame.height))
         let tint = tint()
         for item in dimmed {
             let overlay = overlays[item.id] ?? Overlay(url: item.url)
