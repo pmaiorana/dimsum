@@ -185,11 +185,11 @@ final class Overlay {
         view.icon = NSWorkspace.shared.icon(forFile: url.path)
     }
 
-    func update(frame: NSRect, tint: NSColor, badge: String?) {
+    func update(frame: NSRect, tint: NSColor, badge: String?, instant: Bool = false) {
         place(frame)
         if view.tint != tint { view.tint = tint; view.needsDisplay = true }
         setBadge(badge)
-        show()
+        show(instant: instant)
     }
 
     /// How far the dimming shape extends past the computed icon edge. When the Dock shrinks to fit,
@@ -219,10 +219,16 @@ final class Overlay {
         return layer.presentation()?.opacity ?? layer.opacity
     }
 
-    func show() {
+    /// `instant`: full strength at once, no fade (an app was just hidden).
+    func show(instant: Bool = false) {
         guard !shown else { return }
-        log("show \(panel.frame.minX) visible=\(panel.isVisible) opacity=\(opacity)")
+        log("show \(panel.frame.minX) visible=\(panel.isVisible) opacity=\(opacity) instant=\(instant)")
         shown = true
+        if instant {
+            setOpacity(1)
+            if !panel.isVisible { panel.orderFrontRegardless() }
+            return
+        }
         if !panel.isVisible {
             setOpacity(0)
             panel.orderFrontRegardless()
@@ -379,10 +385,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func start() {
         let nc = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didUnhideApplicationNotification, NSWorkspace.didActivateApplicationNotification] {
-            nc.addObserver(self, selector: #selector(refresh), name: name, object: nil)
-        }
+        nc.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(appHid(_:)), name: NSWorkspace.didHideApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appUnhid(_:)), name: NSWorkspace.didUnhideApplicationNotification, object: nil)
         // The Dock starts animating when a launch begins, well before "did launch" arrives.
         for name in [NSWorkspace.willLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             nc.addObserver(self, selector: #selector(appLaunchedOrQuit(_:)), name: name, object: nil)
@@ -402,6 +407,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         observeDock()
+        lastHidden = Self.hiddenApps() // apps already hidden at launch fade in as usual
         refresh()
     }
 
@@ -516,6 +522,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               !Settings.minimizesIntoApp, Self.hasMinimizedWindows(app.processIdentifier) else { return refresh() }
         dockWillAnimate(reason: "\(app.localizedName ?? "?") hidden with minimized windows", evenWithoutOverlays: true)
+    }
+
+    /// Unhiding (e.g. with ⌘-Tab) puts the minimized windows back in the Dock, which resizes again.
+    @objc func appUnhid(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              !Settings.minimizesIntoApp, Self.hasMinimizedWindows(app.processIdentifier) else { return refresh() }
+        dockWillAnimate(reason: "\(app.localizedName ?? "?") unhidden with minimized windows")
     }
 
     static func hasMinimizedWindows(_ pid: pid_t) -> Bool {
@@ -684,14 +697,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSColor(white: Settings.tintWhite, alpha: Settings.opacity)
     }
 
+    static func hiddenApps() -> Set<URL> {
+        Set(NSWorkspace.shared.runningApplications.filter(\.isHidden).compactMap { $0.bundleURL?.standardizedFileURL })
+    }
+
     @objc func refresh() {
-        let hidden: Set<URL> = enabled
-            ? Set(NSWorkspace.shared.runningApplications.filter(\.isHidden).compactMap { $0.bundleURL?.standardizedFileURL })
-            : []
+        let nowHidden = Self.hiddenApps()
+        // Worked out here, not from the hide notification: ⌘H activates the next app first, and
+        // that refresh already sees the app as hidden.
+        justHidden.formUnion(nowHidden.subtracting(lastHidden))
+        lastHidden = nowHidden
+        let hidden: Set<URL> = enabled ? nowHidden : []
         // Forget remembered badges only once their app is unhidden. Not when its item is briefly missing
         // from the Dock's list (it is, mid-drag) or the Dock is off screen (auto-hide).
         for url in knownBadges.keys where !hidden.contains(url) { log("badge forgotten: \(url.lastPathComponent)") }
         knownBadges = knownBadges.filter { hidden.contains($0.key) }
+        justHidden.formIntersection(hidden)
         guard !hidden.isEmpty, let primary = NSScreen.screens.first else { return removeAll() }
         // While hovering or settling, overlays stay hidden; positions are in flux.
         guard !hovering, settleTimer == nil else { return }
@@ -727,13 +748,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let overlay = overlays[item.url] ?? Overlay(url: item.url)
             overlays[item.url] = overlay
             overlay.update(frame: iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height), tint: tint,
-                           badge: resolvedBadge(url: item.url, reported: item.badge))
+                           badge: resolvedBadge(url: item.url, reported: item.badge),
+                           instant: justHidden.remove(item.url) != nil)
         }
         for (url, overlay) in overlays where !seen.contains(url) {
             overlays[url] = nil
             overlay.hide()
         }
     }
+
+    /// Apps hidden since the last time their overlay was shown. Their overlay appears at full strength,
+    /// without a fade, like the old translucent icons.
+    var justHidden: Set<URL> = []
+    /// Apps hidden at the last refresh, to spot newly hidden ones.
+    var lastHidden: Set<URL> = []
 
     /// Last badge each dimmed app's Dock item reported.
     var knownBadges: [URL: String] = [:]
