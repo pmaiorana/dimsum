@@ -1305,7 +1305,7 @@ struct DockPreview: View {
             }
         }
         .padding(7)
-        .background(Color(white: 0.36), in: shelf)
+        .background { AquaBackdrop().clipShape(shelf) }
         .overlay { shelf.strokeBorder(.white.opacity(0.18)) }
         .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
         .frame(maxWidth: .infinity)
@@ -1315,6 +1315,33 @@ struct DockPreview: View {
     }
 
     private var shelf: RoundedRectangle { RoundedRectangle(cornerRadius: 18, style: .continuous) }
+}
+
+/// Easter egg: the blue sweep of the first Mac OS X wallpaper, "Aqua Blue".
+struct AquaBackdrop: View {
+    var body: some View {
+        Canvas { context, size in
+            let w = size.width, h = size.height
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .linearGradient(
+                Gradient(colors: [Color(red: 0.20, green: 0.42, blue: 0.75), Color(red: 0.36, green: 0.60, blue: 0.88),
+                                  Color(red: 0.13, green: 0.32, blue: 0.64)]),
+                startPoint: .zero, endPoint: CGPoint(x: w, y: h)))
+            // Each curve is crisp along its top edge and fades out below it.
+            func sweep(from y0: CGFloat, to y1: CGFloat, bend: CGFloat, opacity: Double) {
+                var path = Path()
+                path.move(to: CGPoint(x: 0, y: h * y0))
+                path.addQuadCurve(to: CGPoint(x: w, y: h * y1), control: CGPoint(x: w * 0.5, y: h * bend))
+                path.addLine(to: CGPoint(x: w, y: h))
+                path.addLine(to: CGPoint(x: 0, y: h))
+                path.closeSubpath()
+                context.fill(path, with: .linearGradient(
+                    Gradient(colors: [.white.opacity(opacity), .white.opacity(0)]),
+                    startPoint: CGPoint(x: w * 0.5, y: 0), endPoint: CGPoint(x: w * 0.5, y: h)))
+            }
+            sweep(from: 0.75, to: 0.05, bend: -0.15, opacity: 0.30)
+            sweep(from: 1.0, to: 0.45, bend: 0.1, opacity: 0.28)
+        }
+    }
 }
 
 // MARK: - Main
