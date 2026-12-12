@@ -9,9 +9,16 @@ import SwiftUI
 
 // MARK: - Dock accessibility
 
+/// An app's Dock item. Two running copies of one app have two items with the same URL.
+struct ItemID: Hashable {
+    let url: URL
+    let copy: Int
+}
+
 struct DockIcon {
     let element: AXUIElement
-    let url: URL
+    let id: ItemID
+    var url: URL { id.url }
     let frame: CGRect // AX coordinates: origin top-left of the primary screen
     let badge: String? // Badge text, e.g. "3"
 }
@@ -92,19 +99,39 @@ enum DockAX {
         (attr(el, "AXStatusLabel") as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    /// App items in the Dock, plus the Dock list's own frame. One round trip per item.
-    static func appItems() -> (list: CGRect?, items: [DockIcon]) {
-        guard let list = list(), let listFrame = frame(list) else { invalidate(); return (nil, []) }
+    /// Does the Dock hold any minimized windows?
+    static func hasMinimizedItems() -> Bool {
+        guard let list = list() else { return false }
+        return (attr(list, kAXChildrenAttribute) as? [AXUIElement] ?? []).contains {
+            attr($0, kAXSubroleAttribute) as? String == "AXMinimizedWindowDockItem"
+        }
+    }
+
+    static func position(_ el: AXUIElement) -> CGPoint? {
+        guard let v = attr(el, kAXPositionAttribute), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+        var pt = CGPoint.zero
+        return AXValueGetValue(v as! AXValue, .cgPoint, &pt) ? pt : nil
+    }
+
+    /// App items in the Dock, the Dock list's own frame, and whether the Dock holds minimized windows.
+    /// One round trip per item.
+    static func appItems() -> (list: CGRect?, items: [DockIcon], minimized: Bool) {
+        guard let list = list(), let listFrame = frame(list) else { invalidate(); return (nil, [], false) }
         let names = [kAXSubroleAttribute, kAXURLAttribute, kAXPositionAttribute, kAXSizeAttribute, "AXStatusLabel"]
+        var copies: [URL: Int] = [:]
+        var minimized = false
         let items = (attr(list, kAXChildrenAttribute) as? [AXUIElement] ?? []).compactMap { el -> DockIcon? in
-            guard let v = values(el, names),
-                  v[0] as? String == "AXApplicationDockItem",
-                  let url = v[1] as? URL,
+            guard let v = values(el, names) else { return nil }
+            if v[0] as? String == "AXMinimizedWindowDockItem" { minimized = true }
+            guard v[0] as? String == "AXApplicationDockItem",
+                  let url = (v[1] as? URL)?.standardizedFileURL,
                   let f = frame(position: v[2], size: v[3]) else { return nil }
             let badge = (v[4] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            return DockIcon(element: el, url: url.standardizedFileURL, frame: f, badge: badge)
+            let copy = copies[url, default: 0]
+            copies[url] = copy + 1
+            return DockIcon(element: el, id: ItemID(url: url, copy: copy), frame: f, badge: badge)
         }
-        return (listFrame, items)
+        return (listFrame, items, minimized)
     }
 }
 
@@ -131,6 +158,7 @@ enum Settings {
     /// Pixels of icon inside each Dock item; item width = tilesize + spacing.
     static var tileSize: CGFloat { dock("tilesize") as? CGFloat ?? 48 }
     static var magnifies: Bool { dock("magnification") as? Bool ?? false }
+    static var autohides: Bool { dock("autohide") as? Bool ?? false }
     static var largeSize: CGFloat { dock("largesize") as? CGFloat ?? 128 }
     /// "Minimize windows into application icon": minimized windows get no Dock tiles of their own.
     static var minimizesIntoApp: Bool { dock("minimize-to-application") as? Bool ?? false }
@@ -269,6 +297,12 @@ final class Overlay {
         }
     }
 
+    func hideNow() {
+        shown = false
+        setOpacity(0)
+        panel.orderOut(nil)
+    }
+
     /// Set opacity immediately, cancelling any fade.
     private func setOpacity(_ value: Float) {
         fadeID += 1
@@ -394,7 +428,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.setActivationPolicy(.accessory)
     }
 
-    var overlays: [URL: Overlay] = [:]
+    var overlays: [ItemID: Overlay] = [:]
     var timer: Timer?
     var settingsWindow: NSWindow?
     var enabled = true
@@ -413,7 +447,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // check runs twice a second and a full read only happens when something changed.
     var lastSignature: String?
     var lastFullRead = Date.distantPast
-    var elements: [URL: AXUIElement] = [:] // Dock items of dimmed apps, for badge checks
+    var elements: [ItemID: AXUIElement] = [:] // Dock items of dimmed apps, for badge checks
     var axObserver: AXObserver?
     var observedPID: pid_t = 0
     var pendingRefresh: DispatchWorkItem?
@@ -440,6 +474,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             nc.addObserver(self, selector: #selector(appLaunchedOrQuit(_:)), name: name, object: nil)
         }
         nc.addObserver(self, selector: #selector(appDidLaunch(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        // Entering full screen slides the Dock away.
+        nc.addObserver(self, selector: #selector(refresh), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refresh),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
@@ -473,8 +509,42 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return refresh()
         }
         // Badges change without notice: read just the dimmed apps' badges.
-        for (url, el) in elements {
-            overlays[url]?.setBadge(resolvedBadge(url: url, reported: DockAX.badge(el)))
+        for (id, el) in elements {
+            overlays[id]?.setBadge(resolvedBadge(url: id.url, reported: DockAX.badge(el)))
+        }
+    }
+
+    // Restoring a minimized window and auto-hide slide the Dock, with no notification until it's over.
+    // So when either can happen, one position is checked 10 times a second.
+    var motionTimer: Timer?
+    var watched: (element: AXUIElement, position: CGPoint)?
+
+    /// Watch the last dimmed icon: minimized windows sit at that end of the Dock, so it moves the most.
+    /// With none on screen (auto-hidden), watch the Dock itself.
+    func watchMotion(_ items: [DockIcon], list: CGRect?) {
+        if let last = items.max(by: { $0.frame.minX + $0.frame.minY < $1.frame.minX + $1.frame.minY }) {
+            watched = (last.element, last.frame.origin)
+        } else if let list, let el = DockAX.list() {
+            watched = (el, list.origin)
+        } else {
+            return stopWatchingMotion()
+        }
+        guard motionTimer == nil else { return }
+        motionTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.checkMotion() }
+        motionTimer?.tolerance = 0.02
+    }
+
+    func stopWatchingMotion() {
+        motionTimer?.invalidate()
+        motionTimer = nil
+        watched = nil
+    }
+
+    func checkMotion() {
+        guard !hovering, settleTimer == nil, !checkingHides, let (element, old) = watched,
+              let new = DockAX.position(element) else { return }
+        if abs(new.x - old.x) > 1 || abs(new.y - old.y) > 1 {
+            dockWillAnimate(reason: "dock moving", evenWithoutOverlays: true)
         }
     }
 
@@ -547,10 +617,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if self?.hovering == true { self?.settleTimer = nil }
                 return
             }
-            let (list, items) = DockAX.appItems()
+            let (list, items, _) = DockAX.appItems()
             guard let list else { return }
             for item in items {
-                self.overlays[item.url]?.place(self.iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height))
+                self.overlays[item.id]?.place(self.iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height))
             }
         }
     }
@@ -585,8 +655,38 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return refresh()
         }
         hiddenApps.insert(app)
-        guard !Settings.minimizesIntoApp, Self.hasMinimizedWindows(app.processIdentifier) else { return refresh() }
-        dockWillAnimate(reason: "\(app.localizedName ?? "?") hidden with minimized windows", evenWithoutOverlays: true)
+        // Nothing minimized: nothing will move, so dim at once.
+        guard checkingHides || (!Settings.minimizesIntoApp && DockAX.hasMinimizedItems()) else { return refresh() }
+        hidesToCheck.append(app.processIdentifier)
+        hideCheck?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.checkHides() }
+        hideCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+
+    /// Apps hidden together (⌘⌥H) are checked as a group, so that one without minimized windows
+    /// doesn't appear dimmed just before another makes the Dock move. Overlays wait for the answer.
+    var hidesToCheck: [pid_t] = []
+    var hideCheck: DispatchWorkItem?
+    var hideChecksRunning = 0
+    var checkingHides: Bool { !hidesToCheck.isEmpty || hideChecksRunning > 0 }
+
+    func checkHides() {
+        let pids = hidesToCheck
+        hidesToCheck = []
+        hideChecksRunning += 1
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            let willMove = pids.contains { Self.hasMinimizedWindows($0) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.hideChecksRunning -= 1
+                if willMove {
+                    self.dockWillAnimate(reason: "hidden with minimized windows", evenWithoutOverlays: true)
+                } else {
+                    self.refresh()
+                }
+            }
+        }
     }
 
     /// Unhiding (e.g. with ⌘-Tab) puts the minimized windows back in the Dock, which resizes again.
@@ -644,11 +744,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Past the timeout the Dock is still magnified (e.g. frozen mid-drag): check less often.
             tick += 1
             if Date().timeIntervalSince(started) > timeout, tick % 6 != 0 { return }
-            let (list, items) = DockAX.appItems()
+            let (list, items, _) = DockAX.appItems()
             if followDuringFade, Date().timeIntervalSince(started) < Overlay.fadeOut + 0.05,
                let list, let primary = NSScreen.screens.first {
                 for item in items {
-                    self.overlays[item.url]?.place(self.iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height))
+                    self.overlays[item.id]?.place(self.iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height))
                 }
             }
             let frames = items.map(\.frame)
@@ -792,16 +892,25 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         justHidden.formIntersection(hidden)
         guard !hidden.isEmpty, let primary = NSScreen.screens.first else {
             setCursorNeeded(false)
+            stopWatchingMotion()
             return removeAll()
         }
         // While hovering or settling, overlays stay hidden; positions are in flux.
-        guard !hovering, settleTimer == nil else { return }
+        guard !hovering, settleTimer == nil, !checkingHides else { return }
 
         pendingRefresh?.cancel()
         lastSignature = DockAX.signature()
         lastFullRead = Date()
-        let (list, items) = DockAX.appItems()
-        elements = Dictionary(items.filter { hidden.contains($0.url) }.map { ($0.url, $0.element) }, uniquingKeysWith: { a, _ in a })
+        let (list, items, minimized) = DockAX.appItems()
+        // With several copies of an app running, the Dock doesn't say which item is whose, so dim
+        // them only when every copy is hidden.
+        let itemCounts = Dictionary(items.map { ($0.url, 1) }, uniquingKeysWith: +)
+        let hiddenCounts = Dictionary(hiddenApps.compactMap { $0.bundleURL.map { ($0.standardizedFileURL, 1) } }, uniquingKeysWith: +)
+        let dimmed = items.filter {
+            hidden.contains($0.url) && (itemCounts[$0.url] == 1 || hiddenCounts[$0.url, default: 0] >= itemCounts[$0.url]!)
+        }
+        elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
+        if minimized || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
         if let list { edge = Self.edge(of: list, primary: primary.frame) }
         // Hide-on-hover is only needed when magnification moves icons around.
         hoverRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: true) : nil }
@@ -815,6 +924,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                              width: s.frame.width, height: s.frame.height))
         }
         guard let list, allScreensAX.intersection(list).height >= list.height * 0.9 || primaryAX.contains(list) else {
+            for o in overlays.values { o.hideNow() } // nothing left under them to fade over
             return removeAll()
         }
         // Dock still magnified (e.g. an icon is being dragged out): wait until it shrinks back.
@@ -824,17 +934,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let tint = tint()
-        var seen = Set<URL>()
-        for item in items where hidden.contains(item.url) {
-            seen.insert(item.url)
-            let overlay = overlays[item.url] ?? Overlay(url: item.url)
-            overlays[item.url] = overlay
+        for item in dimmed {
+            let overlay = overlays[item.id] ?? Overlay(url: item.url)
+            overlays[item.id] = overlay
             overlay.update(frame: iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height), tint: tint,
                            badge: resolvedBadge(url: item.url, reported: item.badge),
-                           instant: justHidden.remove(item.url) != nil)
+                           instant: justHidden.contains(item.url))
         }
-        for (url, overlay) in overlays where !seen.contains(url) {
-            overlays[url] = nil
+        justHidden.subtract(dimmed.map(\.url))
+        for (id, overlay) in overlays where elements[id] == nil {
+            overlays[id] = nil
             overlay.hide()
         }
     }
