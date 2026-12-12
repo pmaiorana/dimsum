@@ -881,9 +881,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func makeSettingsWindow() -> NSWindow {
         let host = NSHostingController(rootView: SettingsView(model: settingsModel))
         host.sizingOptions = [.preferredContentSize]
+        host.safeAreaRegions = [] // the content runs under the clear title bar
         let window = NSWindow(contentViewController: host)
-        window.styleMask = [.titled, .closable]
+        window.styleMask = [.titled, .closable, .fullSizeContentView]
         window.title = "dimsum"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        window.standardWindowButton(.zoomButton)?.isHidden = true
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -906,8 +912,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         main.addItem(windowItem)
         return main
     }
-
-    func closeSettings() { settingsWindow?.performClose(nil) }
 
     func setLaunchAtLogin(_ on: Bool) {
         do {
@@ -938,6 +942,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !hidden.isEmpty, let primary = NSScreen.screens.first else {
             setCursorNeeded(false)
             stopWatchingMotion()
+            settingsModel.setDimmedCount(0)
             return removeAll()
         }
         // While hovering or settling, overlays stay hidden; positions are in flux.
@@ -955,6 +960,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             hidden.contains($0.url) && (itemCounts[$0.url] == 1 || hiddenCounts[$0.url, default: 0] >= itemCounts[$0.url]!)
         }
         elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
+        settingsModel.setDimmedCount(dimmed.count)
         if minimized || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
         if let list { edge = Self.edge(of: list, primary: primary.frame) }
         // Hide-on-hover is only needed when magnification moves icons around.
@@ -1080,6 +1086,8 @@ final class SettingsModel: ObservableObject {
     @Published var opacity = 50 { didSet { Settings.opacity = CGFloat(opacity) / 100; controller.refresh() } }
     @Published var tint = 36 { didSet { Settings.tintWhite = CGFloat(tint) / 100; controller.refresh() } }
     @Published var openAtLogin = false
+    /// How many Dock icons are dimmed now.
+    @Published private(set) var dimmedCount = 0
     @Published var autoUpdate = true { didSet { controller.updaterController.updater.automaticallyChecksForUpdates = autoUpdate } }
 
     init(controller: Controller) { self.controller = controller }
@@ -1093,6 +1101,10 @@ final class SettingsModel: ObservableObject {
         autoUpdate = controller.updaterController.updater.automaticallyChecksForUpdates
     }
 
+    func setDimmedCount(_ count: Int) {
+        if dimmedCount != count { dimmedCount = count }
+    }
+
     func setOpenAtLogin(_ on: Bool) {
         controller.setLaunchAtLogin(on)
         openAtLogin = SMAppService.mainApp.status == .enabled
@@ -1102,29 +1114,53 @@ final class SettingsModel: ObservableObject {
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
 
+    private var status: String {
+        guard model.enabled else { return "Off" }
+        switch model.dimmedCount {
+        case 0: return "On, no hidden apps to dim"
+        case 1: return "Dimming 1 hidden app"
+        default: return "Dimming \(model.dimmedCount) hidden apps"
+        }
+    }
+
+    /// Steps of 5%, set only when the step changes: each change redraws the real Dock's overlays.
+    private var opacity: Binding<Double> {
+        Binding(get: { Double(model.opacity) }, set: {
+            let stepped = Int(($0 / 5).rounded()) * 5
+            if stepped != model.opacity { model.opacity = stepped }
+        })
+    }
+
     var body: some View {
         VStack(spacing: 0) {
+            header
+            DockPreview(enabled: model.enabled, tint: Color(white: Double(model.tint) / 100, opacity: Double(model.opacity) / 100))
+                .padding(.horizontal, 20)
             Form {
                 Section {
-                    Toggle("Enabled", isOn: $model.enabled)
-                    Picker("Opacity", selection: $model.opacity) {
-                        ForEach([30, 40, 50, 60, 70], id: \.self) { Text("\($0)%").tag($0) }
+                    LabeledContent("Opacity") {
+                        HStack(spacing: 10) {
+                            Slider(value: opacity, in: 30...70) { Text("Opacity") }
+                                .labelsHidden()
+                                .frame(width: 180)
+                            Text("\(model.opacity)%")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .frame(width: 36, alignment: .trailing)
+                        }
                     }
-                    .disabled(!model.enabled)
                     Picker("Tint", selection: $model.tint) {
                         Text("Dark").tag(15)
                         Text("Default").tag(36)
                         Text("Light").tag(90)
                     }
-                    .disabled(!model.enabled)
+                    .pickerStyle(.segmented)
                 }
+                .disabled(!model.enabled)
                 Section {
                     Toggle("Open at login", isOn: Binding(get: { model.openAtLogin },
                                                           set: { model.setOpenAtLogin($0) }))
                     Toggle("Check for updates automatically", isOn: $model.autoUpdate)
-                    LabeledContent("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")") {
-                        Button("Check for Updates…") { model.controller.checkForUpdates(nil) }
-                    }
                 } footer: {
                     Text("dimsum runs in the background. Open it again to show this window.")
                         .foregroundStyle(.secondary)
@@ -1133,19 +1169,88 @@ struct SettingsView: View {
             }
             .formStyle(.grouped)
             .scrollDisabled(true)
-
-            HStack {
-                Button("Quit") { NSApp.terminate(nil) }
-                Spacer()
-                Button("Done") { model.controller.closeSettings() }
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 20)
+            .scrollContentBackground(.hidden)
+            footer
         }
-        .frame(width: 400)
+        .frame(width: 420)
         .fixedSize(horizontal: false, vertical: true)
     }
+
+    private var header: some View {
+        HStack(spacing: 14) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 60, height: 60)
+                .padding(.horizontal, -6) // the icon file has a clear margin; line its edge up with the rest
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("dimsum").font(.title2.weight(.semibold))
+                Text(status)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Spacer()
+            Toggle("Enabled", isOn: $model.enabled)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.large)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 40) // clears the close button
+        .padding(.bottom, 16)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")")
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Check for Updates…") { model.controller.checkForUpdates(nil) }
+            Button("Quit") { NSApp.terminate(nil) }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 20)
+    }
+}
+
+/// A small Dock showing what the current settings look like: two of its apps are "hidden" and
+/// dimmed the way the real overlays do it, with the tint cut to the icon's shape.
+struct DockPreview: View {
+    let enabled: Bool
+    let tint: Color
+
+    private static let icons: [(image: NSImage, hidden: Bool)] = [
+        ("com.apple.finder", false), ("com.apple.Safari", false), ("com.apple.mail", true),
+        ("com.apple.iCal", false), ("com.apple.Notes", true), ("com.apple.Music", false),
+    ].compactMap { id, hidden in
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+            .map { (NSWorkspace.shared.icon(forFile: $0.path), hidden) }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(Self.icons.indices, id: \.self) { i in
+                let icon = Image(nsImage: Self.icons[i].image).resizable()
+                icon
+                    .overlay { tint.mask { icon }.opacity(enabled && Self.icons[i].hidden ? 1 : 0) }
+                    .frame(width: 46, height: 46)
+            }
+        }
+        .padding(7)
+        .background(Color(white: 0.36), in: shelf)
+        .overlay { shelf.strokeBorder(.white.opacity(0.18)) }
+        .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+        .frame(maxWidth: .infinity)
+        .frame(height: 112)
+        .background(LinearGradient(colors: [Color(red: 0.42, green: 0.49, blue: 0.62), Color(red: 0.17, green: 0.20, blue: 0.28)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .animation(.easeInOut(duration: 0.16), value: enabled)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Preview of dimmed Dock icons")
+    }
+
+    private var shelf: RoundedRectangle { RoundedRectangle(cornerRadius: 18, style: .continuous) }
 }
 
 // MARK: - Main
