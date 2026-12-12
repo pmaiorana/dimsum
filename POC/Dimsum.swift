@@ -919,6 +919,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
+        // Done, ⌘W and ⌘Q close the window; a close button would need a row of its own.
+        window.standardWindowButton(.closeButton)?.isHidden = true
         window.standardWindowButton(.miniaturizeButton)?.isHidden = true
         window.standardWindowButton(.zoomButton)?.isHidden = true
         window.isReleasedWhenClosed = false
@@ -1244,7 +1246,7 @@ struct SettingsView: View {
                 .disabled(!model.trusted)
         }
         .padding(.horizontal, 20)
-        .padding(.top, 40) // clears the close button
+        .padding(.top, 14) // 20 with the icon's clear margin, matching the sides
         .padding(.bottom, 16)
     }
 
