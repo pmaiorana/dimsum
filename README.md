@@ -79,7 +79,7 @@ dimsum has no menu bar icon. Open the app to show its settings window; it also a
 - **Tint:** Dark, Default or Light. Pick the one closest to your Dock's background, which changes with your wallpaper.
 - **Open at login:** on by default.
 - **Check for updates automatically:** on by default. **Check for Updates…** checks now.
-- **Done** (or ⌘W): closes the window and leaves dimsum running. ⌘Q stops it.
+- **Done** (or ⌘W or ⌘Q): closes the window and leaves dimsum running. To stop it, hold **Option** in its app menu and choose **Quit Completely** (⌥⌘Q), or use its Dock icon's menu while the window is open.
 
 ## Known limitations
 

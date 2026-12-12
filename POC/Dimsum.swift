@@ -933,7 +933,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates(_:)), keyEquivalent: "").target = self
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit dimsum", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        // ⌘Q closes the window and leaves dimsum running. Holding Option turns it into the real quit.
+        appMenu.addItem(withTitle: "Quit dimsum", action: #selector(closeSettings), keyEquivalent: "q").target = self
+        let quitCompletely = makeQuitCompletelyItem()
+        quitCompletely.keyEquivalent = "q"
+        quitCompletely.keyEquivalentModifierMask = [.command, .option]
+        quitCompletely.isAlternate = true
+        appMenu.addItem(quitCompletely)
         appItem.submenu = appMenu
         main.addItem(appItem)
         let windowItem = NSMenuItem()
@@ -944,7 +950,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return main
     }
 
-    func closeSettings() { settingsWindow?.performClose(nil) }
+    @objc func closeSettings() { settingsWindow?.performClose(nil) }
+
+    /// The real quit, in the app menu (with Option) and the Dock menu.
+    func makeQuitCompletelyItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Quit Completely", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        item.target = NSApp
+        return item
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        menu.addItem(makeQuitCompletelyItem())
+        return menu
+    }
 
     func setLaunchAtLogin(_ on: Bool) {
         do {
