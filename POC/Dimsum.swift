@@ -146,15 +146,28 @@ func log(_ s: @autoclosure () -> String) {
 // MARK: - Settings
 
 enum Settings {
+    /// Opacity and tint are kept separately for light and dark mode; these read and write the current one.
     static var opacity: CGFloat {
-        get { UserDefaults.standard.object(forKey: "opacity") as? CGFloat ?? 0.5 }
-        set { UserDefaults.standard.set(newValue, forKey: "opacity") }
+        get { perMode("opacity") ?? 0.5 }
+        set { setPerMode("opacity", newValue) }
     }
     /// Grey level of the tint (0 = black, 1 = white). Should match the Dock background.
     static var tintWhite: CGFloat {
-        get { UserDefaults.standard.object(forKey: "tintWhite") as? CGFloat ?? 0.36 }
-        set { UserDefaults.standard.set(newValue, forKey: "tintWhite") }
+        get { perMode("tintWhite") ?? 0.36 }
+        set { setPerMode("tintWhite", newValue) }
     }
+
+    private static func modeKey(_ key: String) -> String {
+        key + (NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? ".dark" : ".light")
+    }
+    /// Falls back to the single value that versions up to 1.0.3 saved for both modes.
+    private static func perMode(_ key: String) -> CGFloat? {
+        (UserDefaults.standard.object(forKey: modeKey(key)) ?? UserDefaults.standard.object(forKey: key)) as? CGFloat
+    }
+    private static func setPerMode(_ key: String, _ value: CGFloat) {
+        UserDefaults.standard.set(value, forKey: modeKey(key))
+    }
+
     /// Pixels of icon inside each Dock item; item width = tilesize + spacing.
     static var tileSize: CGFloat { dock("tilesize") as? CGFloat ?? 48 }
     static var magnifies: Bool { dock("magnification") as? Bool ?? false }
@@ -494,6 +507,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     var overlays: [ItemID: Overlay] = [:]
     var timer: Timer?
+    var appearanceObservation: NSKeyValueObservation?
     var settingsWindow: NSWindow?
     var enabled = true
 
@@ -542,6 +556,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         nc.addObserver(self, selector: #selector(refresh), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refresh),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        // Light and dark mode have their own opacity and tint.
+        appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in self?.settingsModel.loadDimming() }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
         timer?.tolerance = 0.1 // lets macOS group wake-ups
         if logging {
@@ -976,7 +992,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// Dock background, roughly. The overlay blends the icon toward it, like the old translucent look.
-    /// The Dock's colour follows the wallpaper, not light/dark mode, so it's a manual setting for now.
+    /// The Dock's colour follows the wallpaper, which can change with light/dark mode, so it's a
+    /// manual setting, kept separately for each mode.
     func tint() -> NSColor {
         NSColor(white: Settings.tintWhite, alpha: Settings.opacity)
     }
@@ -1147,10 +1164,15 @@ final class SettingsModel: ObservableObject {
     /// Picks up the current values each time the window opens.
     func reload() {
         enabled = controller.enabled
-        opacity = Int((Settings.opacity * 100).rounded())
-        tint = Int((Settings.tintWhite * 100).rounded())
+        loadDimming()
         openAtLogin = SMAppService.mainApp.status == .enabled
         autoUpdate = controller.updaterController.updater.automaticallyChecksForUpdates
+    }
+
+    /// Picks up the opacity and tint for the current mode, and redraws the overlays with them.
+    func loadDimming() {
+        opacity = Int((Settings.opacity * 100).rounded())
+        tint = Int((Settings.tintWhite * 100).rounded())
     }
 
     func setOpenAtLogin(_ on: Bool) {
@@ -1161,6 +1183,7 @@ final class SettingsModel: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
+    @Environment(\.colorScheme) private var colorScheme
 
     private var status: String {
         guard model.trusted else { return "Needs permission" }
@@ -1205,6 +1228,8 @@ struct SettingsView: View {
                         Text("Light").tag(90)
                     }
                     .pickerStyle(.segmented)
+                } header: {
+                    Text(colorScheme == .dark ? "Dark mode" : "Light mode")
                 }
                 .disabled(!model.enabled || !model.trusted)
                 Section {

@@ -77,6 +77,7 @@ dimsum has no menu bar icon. Open the app to show its settings window; it also a
 - **Preview:** a small Dock that shows how the current opacity and tint look.
 - **Opacity:** how strong the dimming is, 30–70%.
 - **Tint:** Dark, Default or Light. Pick the one closest to your Dock's background, which changes with your wallpaper.
+- **Light and dark mode:** each keeps its own opacity and tint. The window shows and changes the ones for the mode you're in, and dimsum switches when your Mac does.
 - **Open at login:** on by default.
 - **Check for updates automatically:** on by default. **Check for Updates…** checks now.
 - **Done** (or ⌘W or ⌘Q): closes the window and leaves dimsum running. To stop it, hold **Option** in its app menu and choose **Quit Completely** (⌥⌘Q), or use its Dock icon's menu while the window is open.
