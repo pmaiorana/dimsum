@@ -279,8 +279,8 @@ final class Overlay {
     }
 
     // DIMSUM_FADE_IN / DIMSUM_FADE_OUT override the fade lengths in seconds, for testing.
-    static let fadeIn: TimeInterval = ProcessInfo.processInfo.environment["DIMSUM_FADE_IN"].flatMap(Double.init) ?? 0.2
-    static let fadeOut: TimeInterval = ProcessInfo.processInfo.environment["DIMSUM_FADE_OUT"].flatMap(Double.init) ?? 0.2
+    static let fadeIn: TimeInterval = ProcessInfo.processInfo.environment["DIMSUM_FADE_IN"].flatMap(Double.init) ?? 0.16
+    static let fadeOut: TimeInterval = ProcessInfo.processInfo.environment["DIMSUM_FADE_OUT"].flatMap(Double.init) ?? 0.16
     private var shown = false
     private var fadeID = 0 // only the latest fade's completion counts
 
