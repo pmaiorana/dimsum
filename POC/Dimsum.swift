@@ -1210,7 +1210,7 @@ struct SettingsView: View {
                                                           set: { model.setOpenAtLogin($0) }))
                     Toggle("Check for updates automatically", isOn: $model.autoUpdate)
                 } footer: {
-                    Text("dimsum runs in the background. Open it again to show this window.")
+                    Text("dimsum runs in the background. Reopen it for settings.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
