@@ -19,10 +19,16 @@ struct DockIcon {
 /// Reads the Dock through Accessibility. Each call is a round trip to the Dock process,
 /// so reads are batched and the list element is cached.
 enum DockAX {
-    private static var cachedPID: pid_t = 0
+    private static var cachedPID: pid_t?
     private static var cachedList: AXUIElement?
 
+    /// Cached until the Dock stops answering or `recheckPID` sees a new one.
     static var dockPID: pid_t? {
+        if cachedPID == nil { cachedPID = lookUpPID() }
+        return cachedPID
+    }
+
+    private static func lookUpPID() -> pid_t? {
         NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier
     }
 
@@ -57,17 +63,22 @@ enum DockAX {
 
     /// The Dock's icon list, cached until the Dock restarts or the element stops answering.
     static func list() -> AXUIElement? {
+        if let cachedList { return cachedList }
         guard let pid = dockPID else { return nil }
-        if pid == cachedPID, let cachedList { return cachedList }
         let app = AXUIElementCreateApplication(pid)
         let found = (attr(app, kAXChildrenAttribute) as? [AXUIElement])?
             .first { attr($0, kAXRoleAttribute) as? String == "AXList" }
-        cachedPID = pid
         cachedList = found
         return found
     }
 
-    static func invalidate() { cachedList = nil; cachedPID = 0 }
+    static func invalidate() { cachedList = nil; cachedPID = nil }
+
+    /// Notice a restarted Dock even when nothing has read from it.
+    static func recheckPID() {
+        let pid = lookUpPID()
+        if pid != cachedPID { cachedPID = pid; cachedList = nil }
+    }
 
     /// Cheap check for layout changes: the list's frame and item count (two round trips).
     static func signature() -> String? {
@@ -313,17 +324,42 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// A plain timer doesn't fire during pop-up menu tracking, so it can't make the menus stutter.
     var cursorPoll: Timer?
 
+    var settingsInFront = false
+    /// The cursor only matters while something is dimmed and the Dock magnifies.
+    var cursorNeeded = false
+
     func windowDidBecomeKey(_ notification: Notification) {
-        stopMouseMonitor()
-        cursorPoll?.invalidate()
-        cursorPoll = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.mouseMoved() }
+        settingsInFront = true
+        updateCursorWatch()
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        settingsInFront = false
+        updateCursorWatch()
+        mouseMoved() // catch up on where the cursor went while the window was in front
+    }
+
+    func setCursorNeeded(_ needed: Bool) {
+        guard needed != cursorNeeded else { return }
+        log("cursor watch \(needed)")
+        cursorNeeded = needed
+        updateCursorWatch()
+        if needed {
+            mouseMoved() // the cursor may already be over the Dock
+        } else if hovering {
+            hovering = false
+            settleTimer?.invalidate()
+            settleTimer = nil
+        }
+    }
+
+    func updateCursorWatch() {
+        if cursorNeeded, !settingsInFront { startMouseMonitor() } else { stopMouseMonitor() }
         cursorPoll?.invalidate()
         cursorPoll = nil
-        startMouseMonitor()
-        mouseMoved() // catch up on where the cursor went while the window was in front
+        if cursorNeeded, settingsInFront {
+            cursorPoll = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.mouseMoved() }
+        }
     }
 
     /// Opening the app again while it's running shows the settings window.
@@ -383,6 +419,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var pendingRefresh: DispatchWorkItem?
     static let backstopInterval: TimeInterval = 5
 
+    /// Hidden apps, kept up to date from hide, unhide, launch and quit notifications. Asking macOS
+    /// is slow (a round trip per running process, ~15 ms in all), so that's only a backstop.
+    var hiddenApps: Set<NSRunningApplication> = []
+    var lastScan = Date.distantPast
+    var hiddenURLs: Set<URL> { Set(hiddenApps.compactMap { $0.bundleURL?.standardizedFileURL }) }
+
+    func rescanHidden() {
+        lastScan = Date()
+        hiddenApps = Set(NSWorkspace.shared.runningApplications.filter(\.isHidden))
+    }
+
     func start() {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -392,10 +439,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for name in [NSWorkspace.willLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             nc.addObserver(self, selector: #selector(appLaunchedOrQuit(_:)), name: name, object: nil)
         }
-        nc.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appDidLaunch(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refresh),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        startMouseMonitor()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
         timer?.tolerance = 0.1 // lets macOS group wake-ups
         if logging {
@@ -407,7 +453,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         observeDock()
-        lastHidden = Self.hiddenApps() // apps already hidden at launch fade in as usual
+        rescanHidden()
+        lastHidden = hiddenURLs // apps already hidden at launch fade in as usual
         refresh()
     }
 
@@ -416,8 +463,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func tick() {
         if DockAX.dockPID != observedPID { DockAX.invalidate(); observeDock(); return refresh() }
         guard enabled, !hovering, settleTimer == nil else { return }
-        let anyHidden = NSWorkspace.shared.runningApplications.contains { $0.isHidden }
-        guard anyHidden else { return overlays.isEmpty ? () : refresh() }
+        if Date().timeIntervalSince(lastScan) > Self.backstopInterval {
+            DockAX.recheckPID() // a change is picked up on the next tick
+            rescanHidden()
+            if hiddenURLs != lastHidden { return refresh() }
+        }
+        guard !hiddenApps.isEmpty else { return overlays.isEmpty ? () : refresh() }
         if DockAX.signature() != lastSignature || Date().timeIntervalSince(lastFullRead) > Self.backstopInterval {
             return refresh()
         }
@@ -467,6 +518,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var mouseEventCount = 0 // for the debug log
 
     func mouseMoved() {
+        guard cursorNeeded else { return }
         mouseEventCount += 1
         // Enter on the smaller area (unmagnified Dock), leave on the larger one (magnified Dock),
         // so the trigger strip above an idle Dock stays small.
@@ -503,11 +555,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// An app can be launched already hidden.
+    @objc func appDidLaunch(_ note: Notification) {
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, app.isHidden {
+            hiddenApps.insert(app)
+        }
+        refresh()
+    }
+
     /// An app with a Dock icon launching or quitting makes the Dock slide and resize its icons for
     /// about half a second (measured: ~0.35 s on launch, ~0.6 s on quit). Fade out, wait for the
     /// icons to stop, then fade back in at the final positions.
     @objc func appLaunchedOrQuit(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        if let app, note.name == NSWorkspace.didTerminateApplicationNotification { hiddenApps.remove(app) }
         // Background apps don't appear in the Dock; nothing moves. (At "will launch" the policy
         // may not be known yet, so only rule out apps that are known not to be regular.)
         if let app, app.activationPolicy != .regular, note.name != NSWorkspace.willLaunchApplicationNotification {
@@ -519,23 +580,43 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Hiding an app takes its minimized windows out of the Dock, which then slides and resizes like
     /// a quit. Wait for that before showing the new overlay.
     @objc func appHid(_ note: Notification) {
-        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              !Settings.minimizesIntoApp, Self.hasMinimizedWindows(app.processIdentifier) else { return refresh() }
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+            rescanHidden()
+            return refresh()
+        }
+        hiddenApps.insert(app)
+        guard !Settings.minimizesIntoApp, Self.hasMinimizedWindows(app.processIdentifier) else { return refresh() }
         dockWillAnimate(reason: "\(app.localizedName ?? "?") hidden with minimized windows", evenWithoutOverlays: true)
     }
 
     /// Unhiding (e.g. with ⌘-Tab) puts the minimized windows back in the Dock, which resizes again.
     @objc func appUnhid(_ note: Notification) {
-        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              !Settings.minimizesIntoApp, Self.hasMinimizedWindows(app.processIdentifier) else { return refresh() }
-        dockWillAnimate(reason: "\(app.localizedName ?? "?") unhidden with minimized windows")
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+            rescanHidden()
+            return refresh()
+        }
+        hiddenApps.remove(app)
+        refresh() // undim it right away
+        guard !overlays.isEmpty, !Settings.minimizesIntoApp else { return }
+        // An app that's busy unhiding can take a while to answer, so don't wait for it here.
+        let pid = app.processIdentifier, name = app.localizedName ?? "?"
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard Self.hasMinimizedWindows(pid) else { return }
+            DispatchQueue.main.async { self?.dockWillAnimate(reason: "\(name) unhidden with minimized windows") }
+        }
     }
 
     static func hasMinimizedWindows(_ pid: pid_t) -> Bool {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25) // don't stall on an unresponsive app
-        let windows = DockAX.attr(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
-        return windows.contains { DockAX.attr($0, kAXMinimizedAttribute) as? Bool == true }
+        for window in DockAX.attr(app, kAXWindowsAttribute) as? [AXUIElement] ?? [] {
+            AXUIElementSetMessagingTimeout(window, 0.25) // the app's timeout doesn't cover its windows
+            var value: AnyObject?
+            let result = AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &value)
+            if result == .cannotComplete { return false } // stopped answering: don't try every window
+            if value as? Bool == true { return true }
+        }
+        return false
     }
 
     /// `evenWithoutOverlays`: also hold back an overlay that's about to appear.
@@ -697,14 +778,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSColor(white: Settings.tintWhite, alpha: Settings.opacity)
     }
 
-    static func hiddenApps() -> Set<URL> {
-        Set(NSWorkspace.shared.runningApplications.filter(\.isHidden).compactMap { $0.bundleURL?.standardizedFileURL })
-    }
-
     @objc func refresh() {
-        let nowHidden = Self.hiddenApps()
-        // Worked out here, not from the hide notification: ⌘H activates the next app first, and
-        // that refresh already sees the app as hidden.
+        let nowHidden = hiddenURLs
+        // Worked out here, not from the hide notification: a rescan can see the app as hidden
+        // before its notification arrives.
         justHidden.formUnion(nowHidden.subtracting(lastHidden))
         lastHidden = nowHidden
         let hidden: Set<URL> = enabled ? nowHidden : []
@@ -713,7 +790,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for url in knownBadges.keys where !hidden.contains(url) { log("badge forgotten: \(url.lastPathComponent)") }
         knownBadges = knownBadges.filter { hidden.contains($0.key) }
         justHidden.formIntersection(hidden)
-        guard !hidden.isEmpty, let primary = NSScreen.screens.first else { return removeAll() }
+        guard !hidden.isEmpty, let primary = NSScreen.screens.first else {
+            setCursorNeeded(false)
+            return removeAll()
+        }
         // While hovering or settling, overlays stay hidden; positions are in flux.
         guard !hovering, settleTimer == nil else { return }
 
@@ -726,6 +806,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Hide-on-hover is only needed when magnification moves icons around.
         hoverRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: true) : nil }
         enterRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: false) : nil }
+        setCursorNeeded(enterRect != nil)
+        guard !hovering else { return } // the cursor was already over the Dock
         // Dock auto-hidden or off-screen: hide overlays.
         let primaryAX = CGRect(origin: .zero, size: primary.frame.size)
         let allScreensAX = NSScreen.screens.reduce(CGRect.null) { acc, s in
