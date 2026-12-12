@@ -1220,7 +1220,7 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             footer
         }
-        .frame(width: 420)
+        .frame(width: 360)
         .fixedSize(horizontal: false, vertical: true)
     }
 
