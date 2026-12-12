@@ -944,6 +944,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return main
     }
 
+    func closeSettings() { settingsWindow?.performClose(nil) }
+
     func setLaunchAtLogin(_ on: Bool) {
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
@@ -1260,7 +1262,8 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Button("Check for Updates…") { model.controller.checkForUpdates(nil) }
-            Button("Quit") { NSApp.terminate(nil) }
+            Button("Done") { model.controller.closeSettings() } // leaves dimsum running
+                .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 20)
