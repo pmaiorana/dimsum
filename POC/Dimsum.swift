@@ -1246,8 +1246,14 @@ struct SettingsView: View {
     /// Takes the preview's place, at the same height, until permission is granted.
     private var permissionBanner: some View {
         VStack(spacing: 12) {
-            Label("dimsum needs Accessibility access to find your Dock icons.", systemImage: "lock.fill")
-                .font(.callout.weight(.medium))
+            VStack(spacing: 3) {
+                Label("dimsum needs permission to find your Dock icons.", systemImage: "lock.fill")
+                    .font(.callout.weight(.medium))
+                // macOS 27's name for the Accessibility permission.
+                Text("Turn it on under Device Control and Data Access.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             Button("Open System Settings") { model.controller.openAccessibilitySettings() }
                 .buttonStyle(.borderedProminent)
         }
