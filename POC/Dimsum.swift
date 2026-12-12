@@ -994,7 +994,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !hidden.isEmpty, let primary = NSScreen.screens.first else {
             setCursorNeeded(false)
             stopWatchingMotion()
-            settingsModel.setDimmedCount(0)
             return removeAll()
         }
         // While hovering or settling, overlays stay hidden; positions are in flux.
@@ -1012,7 +1011,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             hidden.contains($0.url) && (itemCounts[$0.url] == 1 || hiddenCounts[$0.url, default: 0] >= itemCounts[$0.url]!)
         }
         elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
-        settingsModel.setDimmedCount(dimmed.count)
         if minimized || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
         if let list { edge = Self.edge(of: list, primary: primary.frame) }
         // Hide-on-hover is only needed when magnification moves icons around.
@@ -1140,8 +1138,6 @@ final class SettingsModel: ObservableObject {
     @Published var openAtLogin = false
     /// Whether dimsum has Accessibility permission.
     @Published var trusted = true
-    /// How many Dock icons are dimmed now.
-    @Published private(set) var dimmedCount = 0
     @Published var autoUpdate = true { didSet { controller.updaterController.updater.automaticallyChecksForUpdates = autoUpdate } }
 
     init(controller: Controller) { self.controller = controller }
@@ -1155,10 +1151,6 @@ final class SettingsModel: ObservableObject {
         autoUpdate = controller.updaterController.updater.automaticallyChecksForUpdates
     }
 
-    func setDimmedCount(_ count: Int) {
-        if dimmedCount != count { dimmedCount = count }
-    }
-
     func setOpenAtLogin(_ on: Bool) {
         controller.setLaunchAtLogin(on)
         openAtLogin = SMAppService.mainApp.status == .enabled
@@ -1170,12 +1162,7 @@ struct SettingsView: View {
 
     private var status: String {
         guard model.trusted else { return "Needs permission" }
-        guard model.enabled else { return "Off" }
-        switch model.dimmedCount {
-        case 0: return "On, no hidden apps to dim"
-        case 1: return "Dimming 1 hidden app"
-        default: return "Dimming \(model.dimmedCount) hidden apps"
-        }
+        return model.enabled ? "Active" : "Off"
     }
 
     /// Steps of 5%, set only when the step changes: each change redraws the real Dock's overlays.
@@ -1248,13 +1235,12 @@ struct SettingsView: View {
                 Text("dimsum").font(.title2.weight(.semibold))
                 Text(status)
                     .foregroundStyle(.secondary)
-                    .monospacedDigit()
             }
             Spacer()
             Toggle("Enabled", isOn: $model.enabled)
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .controlSize(.large)
+                .controlSize(.small)
                 .disabled(!model.trusted)
         }
         .padding(.horizontal, 20)
@@ -1262,7 +1248,7 @@ struct SettingsView: View {
         .padding(.bottom, 16)
     }
 
-    /// Takes the preview's place, at the same height, until permission is granted.
+    /// Takes the preview's place until permission is granted.
     private var permissionBanner: some View {
         VStack(spacing: 12) {
             VStack(spacing: 3) {
@@ -1277,7 +1263,7 @@ struct SettingsView: View {
                 .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: DockPreview.height)
+        .frame(height: 112)
         .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
@@ -1301,8 +1287,6 @@ struct DockPreview: View {
     let enabled: Bool
     let tint: Color
 
-    static let height: CGFloat = 112
-
     private static let icons: [(image: NSImage, hidden: Bool)] = [
         ("com.apple.finder", false), ("com.apple.Safari", false), ("com.apple.mail", true),
         ("com.apple.iCal", false), ("com.apple.Notes", true), ("com.apple.Music", false),
@@ -1325,10 +1309,6 @@ struct DockPreview: View {
         .overlay { shelf.strokeBorder(.white.opacity(0.18)) }
         .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
         .frame(maxWidth: .infinity)
-        .frame(height: Self.height)
-        .background(LinearGradient(colors: [Color(red: 0.42, green: 0.49, blue: 0.62), Color(red: 0.17, green: 0.20, blue: 0.28)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .animation(.easeInOut(duration: 0.16), value: enabled)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Preview of dimmed Dock icons")

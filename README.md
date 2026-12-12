@@ -73,7 +73,7 @@ open --env DIMSUM_FEED_URL=http://127.0.0.1:8123/appcast.xml build/dimsum.app
 
 dimsum has no menu bar icon. Open the app to show its settings window; it also appears in the Dock while the window is open. When macOS starts it at login, it stays in the background.
 
-- **The switch at the top:** turns dimming on or off. The line beside it says how many hidden apps are dimmed.
+- **The switch at the top:** turns dimming on or off.
 - **Preview:** a small Dock that shows how the current opacity and tint look.
 - **Opacity:** how strong the dimming is, 30–70%.
 - **Tint:** Dark, Default or Light. Pick the one closest to your Dock's background, which changes with your wallpaper.
