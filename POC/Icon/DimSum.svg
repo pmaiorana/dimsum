@@ -1,17 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-<defs>
-<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A303B"/><stop offset="1" stop-color="#0D1015"/></linearGradient>
-<linearGradient id="rim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.16"/><stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.02"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0.06"/></linearGradient>
-<radialGradient id="glow"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.45"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient>
-<radialGradient id="shadow"><stop offset="0.7" stop-color="#000000" stop-opacity="0.55"/><stop offset="1" stop-color="#000000" stop-opacity="0"/></radialGradient>
-<linearGradient id="knob" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#F2F4F7"/><stop offset="1" stop-color="#9AA2AE"/></linearGradient>
-<linearGradient id="face" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C9CED6"/><stop offset="1" stop-color="#EEF1F4"/></linearGradient>
-</defs>
-<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
-<rect x="104" y="104" width="816" height="816" rx="181" fill="none" stroke="url(#rim)" stroke-width="8"/>
-<circle cx="306" cy="736" r="56" fill="url(#glow)"/><circle cx="306" cy="736" r="30" fill="#F4F7FB" fill-opacity="1"/><circle cx="220" cy="530" r="30" fill="#F4F7FB" fill-opacity="0.82"/><circle cx="306" cy="324" r="30" fill="#F4F7FB" fill-opacity="0.64"/><circle cx="512" cy="238" r="30" fill="#F4F7FB" fill-opacity="0.48"/><circle cx="718" cy="324" r="30" fill="#F4F7FB" fill-opacity="0.34"/><circle cx="804" cy="530" r="30" fill="#F4F7FB" fill-opacity="0.22"/><circle cx="718" cy="736" r="30" fill="#F4F7FB" fill-opacity="0.12"/>
-<circle cx="512" cy="552" r="232" fill="url(#shadow)"/>
-<circle cx="512" cy="530" r="196" fill="url(#knob)"/>
-<circle cx="512" cy="530" r="170" fill="url(#face)"/>
-<line x1="467" y1="485" x2="416" y2="434" stroke="#1B2029" stroke-width="30" stroke-linecap="round"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><defs>
+<clipPath id="tile">
+<rect x="100" y="100" width="824" height="824" rx="186"/></clipPath></defs>
+<g clip-path="url(#tile)">
+<rect x="100" y="100" width="824" height="824" fill="#0b0c12"/>
+<rect x="284.6" y="119.8" width="125.2" height="125.2" rx="27.6" fill="#34265e"/>
+<rect x="779.0" y="119.8" width="125.2" height="125.2" rx="27.6" fill="#1c305e"/>
+<rect x="449.4" y="284.6" width="125.2" height="125.2" rx="27.6" fill="#1c305e"/>
+<rect x="119.8" y="449.4" width="125.2" height="125.2" rx="27.6" fill="#3d521f"/>
+<rect x="614.2" y="449.4" width="125.2" height="125.2" rx="27.6" fill="#144c5e"/>
+<rect x="284.6" y="614.2" width="125.2" height="125.2" rx="27.6" fill="#59252b"/>
+<rect x="449.4" y="779.0" width="125.2" height="125.2" rx="27.6" fill="#59401b"/>
+<rect x="779.0" y="779.0" width="125.2" height="125.2" rx="27.6" fill="#59252b"/>
+<rect x="119.8" y="119.8" width="125.2" height="125.2" rx="27.6" fill="#27d3ff"/>
+<rect x="449.4" y="119.8" width="125.2" height="125.2" rx="27.6" fill="#ff5a5f"/>
+<rect x="614.2" y="119.8" width="125.2" height="125.2" rx="27.6" fill="#a6e83a"/>
+<rect x="119.8" y="284.6" width="125.2" height="125.2" rx="27.6" fill="#f043c8"/>
+<rect x="284.6" y="284.6" width="125.2" height="125.2" rx="27.6" fill="#ffb02e"/>
+<rect x="614.2" y="284.6" width="125.2" height="125.2" rx="27.6" fill="#1fe0a8"/>
+<rect x="779.0" y="284.6" width="125.2" height="125.2" rx="27.6" fill="#8b5cff"/>
+<rect x="284.6" y="449.4" width="125.2" height="125.2" rx="27.6" fill="#3f7bff"/>
+<rect x="449.4" y="449.4" width="125.2" height="125.2" rx="27.6" fill="#f043c8"/>
+<rect x="779.0" y="449.4" width="125.2" height="125.2" rx="27.6" fill="#ffb02e"/>
+<rect x="119.8" y="614.2" width="125.2" height="125.2" rx="27.6" fill="#1fe0a8"/>
+<rect x="449.4" y="614.2" width="125.2" height="125.2" rx="27.6" fill="#8b5cff"/>
+<rect x="614.2" y="614.2" width="125.2" height="125.2" rx="27.6" fill="#a6e83a"/>
+<rect x="779.0" y="614.2" width="125.2" height="125.2" rx="27.6" fill="#f043c8"/>
+<rect x="119.8" y="779.0" width="125.2" height="125.2" rx="27.6" fill="#3f7bff"/>
+<rect x="284.6" y="779.0" width="125.2" height="125.2" rx="27.6" fill="#27d3ff"/>
+<rect x="614.2" y="779.0" width="125.2" height="125.2" rx="27.6" fill="#3f7bff"/></g></svg>
