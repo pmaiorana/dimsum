@@ -31,7 +31,7 @@ It also handles:
 ## Install
 
 1. Download `dimsum-<version>.zip` from the [latest release](https://github.com/pmaiorana/dimsum/releases/latest), unzip it, and move `dimsum.app` to Applications.
-2. Open it. macOS asks for Accessibility permission: turn on **dimsum** in System Settings → Privacy & Security → Accessibility, then open dimsum again.
+2. Open it. macOS asks for Accessibility permission: turn on **dimsum** in System Settings → Privacy & Security → Accessibility. Dimming starts once it's on.
 
 It updates itself from then on.
 
@@ -47,7 +47,7 @@ POC/build-app.sh [signing identity]
 open build/dimsum.app
 ```
 
-The build script downloads the pinned Sparkle release into `Vendor/` (not committed) and checks its hash. On first launch, grant dimsum Accessibility permission, then open it again. With no signing identity the build is signed ad-hoc, which loses the permission on every rebuild. Pass a certificate's SHA-1 (from `security find-identity -v -p codesigning`) to keep it.
+The build script downloads the pinned Sparkle release into `Vendor/` (not committed) and checks its hash. On first launch, grant dimsum Accessibility permission. With no signing identity the build is signed ad-hoc, which loses the permission on every rebuild. Pass a certificate's SHA-1 (from `security find-identity -v -p codesigning`) to keep it.
 
 Set `DIMSUM_LOG=1` to log hover, fade and refresh events to stderr.
 

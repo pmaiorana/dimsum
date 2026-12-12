@@ -442,8 +442,40 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         start()
         _ = updaterController // starts Sparkle's scheduled checks
-        // Opened by the person: show settings. Started at login: stay in the background.
-        if !launchedAtLogin() { showSettings() }
+        // Opened by the person: show settings. Started at login: stay in the background, unless
+        // permission is missing and nothing can work until it's granted.
+        if !launchedAtLogin() || !trusted { showSettings() }
+        // macOS's own prompt also adds dimsum to the list in System Settings.
+        if !trusted { _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) }
+    }
+
+    // MARK: Accessibility permission
+
+    var trusted = false
+    var permissionTimer: Timer?
+
+    /// Starts or stops dimming when permission is granted or removed. Checked every second while it's
+    /// missing, so dimming starts soon after it's granted, and every 5 seconds otherwise.
+    func checkPermission() {
+        let now = AXIsProcessTrusted()
+        guard now != trusted || permissionTimer == nil else { return }
+        log("accessibility permission \(now)")
+        trusted = now
+        settingsModel.trusted = now
+        permissionTimer?.invalidate()
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: now ? 5 : 1, repeats: true) { [weak self] _ in self?.checkPermission() }
+        permissionTimer?.tolerance = now ? 1 : 0.2
+        if now {
+            DockAX.invalidate()
+            observeDock()
+            rescanHidden()
+            lastHidden = hiddenURLs // apps already hidden fade in as usual
+        }
+        refresh()
+    }
+
+    func openAccessibilitySettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
     /// The launch event says whether macOS opened the app as a login item.
@@ -520,15 +552,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.mouseEventCount = 0
             }
         }
-        observeDock()
-        rescanHidden()
-        lastHidden = hiddenURLs // apps already hidden at launch fade in as usual
-        refresh()
+        checkPermission() // connects to the Dock, now or once permission is granted
     }
 
     /// Twice a second: a cheap check, with a full read only when the Dock's frame or item count changed,
     /// or every few seconds as a backstop (e.g. icons reordered with magnification off).
     func tick() {
+        guard trusted else { return }
         if DockAX.dockPID != observedPID { DockAX.invalidate(); observeDock(); return refresh() }
         guard enabled, !hovering, settleTimer == nil else { return }
         if Date().timeIntervalSince(lastScan) > Self.backstopInterval {
@@ -873,6 +903,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if settingsWindow == nil { settingsWindow = makeSettingsWindow() }
         settingsModel.reload()
+        checkPermission()
         NSApp.activate()
         settingsWindow?.makeKeyAndOrderFront(nil)
         settingsWindow?.orderFrontRegardless() // in front even if macOS declines to activate the app
@@ -933,7 +964,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // before its notification arrives.
         justHidden.formUnion(nowHidden.subtracting(lastHidden))
         lastHidden = nowHidden
-        let hidden: Set<URL> = enabled ? nowHidden : []
+        let hidden: Set<URL> = enabled && trusted ? nowHidden : []
         // Forget remembered badges only once their app is unhidden. Not when its item is briefly missing
         // from the Dock's list (it is, mid-drag) or the Dock is off screen (auto-hide).
         for url in knownBadges.keys where !hidden.contains(url) { log("badge forgotten: \(url.lastPathComponent)") }
@@ -1086,6 +1117,8 @@ final class SettingsModel: ObservableObject {
     @Published var opacity = 50 { didSet { Settings.opacity = CGFloat(opacity) / 100; controller.refresh() } }
     @Published var tint = 36 { didSet { Settings.tintWhite = CGFloat(tint) / 100; controller.refresh() } }
     @Published var openAtLogin = false
+    /// Whether dimsum has Accessibility permission.
+    @Published var trusted = true
     /// How many Dock icons are dimmed now.
     @Published private(set) var dimmedCount = 0
     @Published var autoUpdate = true { didSet { controller.updaterController.updater.automaticallyChecksForUpdates = autoUpdate } }
@@ -1115,6 +1148,7 @@ struct SettingsView: View {
     @ObservedObject var model: SettingsModel
 
     private var status: String {
+        guard model.trusted else { return "Needs permission" }
         guard model.enabled else { return "Off" }
         switch model.dimmedCount {
         case 0: return "On, no hidden apps to dim"
@@ -1134,8 +1168,14 @@ struct SettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            DockPreview(enabled: model.enabled, tint: Color(white: Double(model.tint) / 100, opacity: Double(model.opacity) / 100))
-                .padding(.horizontal, 20)
+            Group {
+                if model.trusted {
+                    DockPreview(enabled: model.enabled, tint: Color(white: Double(model.tint) / 100, opacity: Double(model.opacity) / 100))
+                } else {
+                    permissionBanner
+                }
+            }
+            .padding(.horizontal, 20)
             Form {
                 Section {
                     LabeledContent("Opacity") {
@@ -1156,7 +1196,7 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                 }
-                .disabled(!model.enabled)
+                .disabled(!model.enabled || !model.trusted)
                 Section {
                     Toggle("Open at login", isOn: Binding(get: { model.openAtLogin },
                                                           set: { model.setOpenAtLogin($0) }))
@@ -1194,10 +1234,24 @@ struct SettingsView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.large)
+                .disabled(!model.trusted)
         }
         .padding(.horizontal, 20)
         .padding(.top, 40) // clears the close button
         .padding(.bottom, 16)
+    }
+
+    /// Takes the preview's place, at the same height, until permission is granted.
+    private var permissionBanner: some View {
+        VStack(spacing: 12) {
+            Label("dimsum needs Accessibility access to find your Dock icons.", systemImage: "lock.fill")
+                .font(.callout.weight(.medium))
+            Button("Open System Settings") { model.controller.openAccessibilitySettings() }
+                .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: DockPreview.height)
+        .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private var footer: some View {
@@ -1218,6 +1272,8 @@ struct SettingsView: View {
 struct DockPreview: View {
     let enabled: Bool
     let tint: Color
+
+    static let height: CGFloat = 112
 
     private static let icons: [(image: NSImage, hidden: Bool)] = [
         ("com.apple.finder", false), ("com.apple.Safari", false), ("com.apple.mail", true),
@@ -1241,7 +1297,7 @@ struct DockPreview: View {
         .overlay { shelf.strokeBorder(.white.opacity(0.18)) }
         .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
         .frame(maxWidth: .infinity)
-        .frame(height: 112)
+        .frame(height: Self.height)
         .background(LinearGradient(colors: [Color(red: 0.42, green: 0.49, blue: 0.62), Color(red: 0.17, green: 0.20, blue: 0.28)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing),
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1263,11 +1319,6 @@ enum Main {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-
-        guard AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) else {
-            print("dimsum needs Accessibility permission. Grant it, then relaunch.")
-            exit(1)
-        }
 
         let controller = Controller()
         Main.controller = controller
