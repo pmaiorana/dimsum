@@ -113,16 +113,16 @@ enum DockAX {
         return AXValueGetValue(v as! AXValue, .cgPoint, &pt) ? pt : nil
     }
 
-    /// App items in the Dock, the Dock list's own frame, and whether the Dock holds minimized windows.
-    /// One round trip per item.
-    static func appItems() -> (list: CGRect?, items: [DockIcon], minimized: Bool) {
+    /// App items in the Dock, the Dock list's own frame, and whether it holds minimized windows or a Handoff icon,
+    /// which can make it slide without notice. One round trip per item.
+    static func appItems() -> (list: CGRect?, items: [DockIcon], canSlide: Bool) {
         guard let list = list(), let listFrame = frame(list) else { invalidate(); return (nil, [], false) }
         let names = [kAXSubroleAttribute, kAXURLAttribute, kAXPositionAttribute, kAXSizeAttribute, "AXStatusLabel"]
         var copies: [URL: Int] = [:]
-        var minimized = false
+        var canSlide = false
         let items = (attr(list, kAXChildrenAttribute) as? [AXUIElement] ?? []).compactMap { el -> DockIcon? in
             guard let v = values(el, names) else { return nil }
-            if v[0] as? String == "AXMinimizedWindowDockItem" { minimized = true }
+            if ["AXMinimizedWindowDockItem", "AXHandoffDockItem"].contains(v[0] as? String) { canSlide = true }
             guard v[0] as? String == "AXApplicationDockItem",
                   let url = (v[1] as? URL)?.standardizedFileURL,
                   let f = frame(position: v[2], size: v[3]) else { return nil }
@@ -131,7 +131,7 @@ enum DockAX {
             copies[url] = copy + 1
             return DockIcon(element: el, id: ItemID(url: url, copy: copy), frame: f, badge: badge)
         }
-        return (listFrame, items, minimized)
+        return (listFrame, items, canSlide)
     }
 }
 
@@ -592,8 +592,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // Restoring a minimized window and auto-hide slide the Dock, with no notification until it's over.
-    // So when either can happen, one position is checked 10 times a second.
+    // Restoring a minimized window, a Handoff icon going away and auto-hide slide the Dock without early notice.
+    // So when any of these can happen, one position is checked 10 times a second.
     var motionTimer: Timer?
     var watched: (element: AXUIElement, position: CGPoint)?
 
@@ -1021,7 +1021,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pendingRefresh?.cancel()
         lastSignature = DockAX.signature()
         lastFullRead = Date()
-        let (list, items, minimized) = DockAX.appItems()
+        let (list, items, canSlide) = DockAX.appItems()
         // With several copies of an app running, the Dock doesn't say which item is whose, so dim
         // them only when every copy is hidden.
         let itemCounts = Dictionary(items.map { ($0.url, 1) }, uniquingKeysWith: +)
@@ -1030,7 +1030,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             hidden.contains($0.url) && (itemCounts[$0.url] == 1 || hiddenCounts[$0.url, default: 0] >= itemCounts[$0.url]!)
         }
         elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
-        if minimized || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
+        if canSlide || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
         if let list { edge = Self.edge(of: list, primary: primary.frame) }
         // Hide-on-hover is only needed when magnification moves icons around.
         hoverRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: true) : nil }
