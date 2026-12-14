@@ -3,6 +3,14 @@
     <channel>
         <title>dimsum</title>
         <item>
+            <title>1.1.1</title>
+            <pubDate>Mon, 14 Dec 2026 16:25:43 -0500</pubDate>
+            <sparkle:version>7</sparkle:version>
+            <sparkle:shortVersionString>1.1.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/pmaiorana/dimsum/releases/download/v1.1.1/dimsum-1.1.1.zip" length="1313635" type="application/octet-stream" sparkle:edSignature="6reeLXqEmcKBbvvf/t97LVvcJPqRbJXRtidhZtni0tQclGdnAw+Xj2qWDHvXRT2Th8JpJ1eOLLm1wXa0k7O7BA=="/>
+        </item>
+        <item>
             <title>1.1</title>
             <pubDate>Sat, 12 Dec 2026 00:11:58 -0500</pubDate>
             <sparkle:version>6</sparkle:version>
@@ -17,14 +25,6 @@
             <sparkle:shortVersionString>1.0.3</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
             <enclosure url="https://github.com/pmaiorana/dimsum/releases/download/v1.0.3/dimsum-1.0.3.zip" length="1247673" type="application/octet-stream" sparkle:edSignature="p1aMFm4fkrFCybGP7CeEIS++Z7zmBW+yRtQlsbs2LIZMA4uJKpD+nvJtvd2wp6hd0NEKM7cxOKSdK+CdBJOTDw=="/>
-        </item>
-        <item>
-            <title>1.0.2</title>
-            <pubDate>Fri, 11 Dec 2026 20:00:14 -0500</pubDate>
-            <sparkle:version>4</sparkle:version>
-            <sparkle:shortVersionString>1.0.2</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/pmaiorana/dimsum/releases/download/v1.0.2/dimsum-1.0.2.zip" length="1233767" type="application/octet-stream" sparkle:edSignature="fi/pfSVgLvm07XFceZoyDNBPhVzTV+mHZVuzsTrHuRuYLJ2iLxsksbDlsj5wOYG5yUZx1PLM8KtU3SO09lO/Dw=="/>
         </item>
     </channel>
 </rss>
