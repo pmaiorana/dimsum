@@ -866,7 +866,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Extra margin outside the Dock where fading starts, so the fade is mostly done before
     /// magnification starts moving icons (a fast cursor can otherwise catch overlays out of place).
-    static let approachMargin: CGFloat = 35
+    static let approachMargin: CGFloat = 20
 
     /// The Dock's unmagnified frame, grown toward the screen centre by the approach margin, plus the
     /// extra size of magnified icons when `magnified` is true.
