@@ -837,7 +837,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var follower: DispatchSourceTimer?
     var followActivity: NSObjectProtocol?
     var following: Bool { follower != nil }
+    var followScale: CGFloat = 2 // pixels per point on the Dock's screen
     var restLength: CGFloat = 0 // an app item's length along the Dock, unmagnified
+    /// How much thicker the Dock is than `restLength`, whatever size it is. nil until it's been read at rest.
+    var restPadding: CGFloat?
+
+    /// The Dock can resize during a hover, e.g. to make room for a minimized window. Magnification doesn't
+    /// change its thickness, so that gives the new resting length roughly (it's rounded), and an icon away
+    /// from the cursor gives it exactly.
+    func updateRestLength(_ frames: [CGRect], list: CGRect) {
+        guard let restPadding else { return }
+        let rough = (edge == .bottom ? list.height : list.width) - restPadding
+        let exact = frames.map { edge == .bottom ? $0.width : $0.height }.filter { abs($0 - rough) < 1.5 }.min()
+        guard let exact, abs(exact - restLength) > 0.05 else { return }
+        log("follow: resting length \(restLength) -> \(exact)")
+        restLength = exact
+    }
     var probe: (element: AXUIElement, frame: CGRect)? // the icon nearest the cursor, which moves whenever any does
     var lastCursor = NSPoint.zero
     var lastChange = 0.0 // when an icon or the cursor last moved
@@ -850,7 +865,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func startFollowing() {
         guard !following, restLength > 0 else { return }
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.screens[0]
-        for o in overlays.values { o.beginLive(side: max(Settings.largeSize, Settings.tileSize), scale: screen.backingScaleFactor) }
+        followScale = screen.backingScaleFactor
+        for o in overlays.values { o.beginLive(side: max(Settings.largeSize, Settings.tileSize), scale: followScale) }
         probe = nil
         lastChange = CACurrentMediaTime()
         followStats = []
@@ -908,6 +924,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
         probe = items.min { distance($0.frame) < distance($1.frame) }
 
+        updateRestLength(items.map(\.frame), list: list)
         var moved = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -991,7 +1008,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.hideChecksRunning -= 1
-                if willMove {
+                if willMove, !self.following { // while following, its moves are tracked anyway
                     self.dockWillAnimate(reason: "hidden with minimized windows", evenWithoutOverlays: true)
                 } else {
                     self.refresh()
@@ -1254,6 +1271,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 overlays[id] = nil
                 overlay.hideNow()
             }
+            if !checkingHides { dimWhileFollowing(hidden, primaryHeight: primary.frame.height) }
         }
         // While following or settling, positions are in flux.
         guard !hovering, !following, settleTimer == nil, !checkingHides else { return }
@@ -1262,21 +1280,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastSignature = DockAX.signature()
         lastFullRead = Date()
         let (list, items, canSlide) = DockAX.appItems()
-        // With several copies of an app running, the Dock doesn't say which item is whose, so dim
-        // them only when every copy is hidden.
-        let itemCounts = Dictionary(items.map { ($0.url, 1) }, uniquingKeysWith: +)
-        let hiddenCounts = Dictionary(hiddenApps.compactMap { $0.bundleURL.map { ($0.standardizedFileURL, 1) } }, uniquingKeysWith: +)
-        let dimmed = items.filter {
-            hidden.contains($0.url) && (itemCounts[$0.url] == 1 || hiddenCounts[$0.url, default: 0] >= itemCounts[$0.url]!)
-        }
+        let dimmed = itemsToDim(items, hidden: hidden)
         elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
         if canSlide || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
         if let list { edge = Self.edge(of: list, primary: primary.frame) }
         // Following is only needed when magnification moves icons around.
         hoverRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: true) : nil }
         enterRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: false) : nil }
+        // Nothing was dimmed until now, so the Dock may never have been read at rest. Icons away from the
+        // cursor aren't magnified.
+        if restLength == 0 { restLength = items.map { edge == .bottom ? $0.frame.width : $0.frame.height }.min() ?? 0 }
         setCursorNeeded(enterRect != nil)
-        guard !hovering else { return } // the cursor was already over the Dock
+        guard !hovering else { // the cursor was already over the Dock
+            if following { dimWhileFollowing(hidden, primaryHeight: primary.frame.height) }
+            return
+        }
         // Dock auto-hidden or off-screen: hide overlays.
         let primaryAX = CGRect(origin: .zero, size: primary.frame.size)
         let allScreensAX = NSScreen.screens.reduce(CGRect.null) { acc, s in
@@ -1293,7 +1311,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return waitForDockToSettle()
         }
 
-        if let first = items.first { restLength = edge == .bottom ? first.frame.width : first.frame.height }
+        if let first = items.first {
+            restLength = edge == .bottom ? first.frame.width : first.frame.height
+            restPadding = (edge == .bottom ? list.height : list.width) - restLength
+        }
         OverlayStrip.shared.setFrame(stripFrame(list: list, primaryHeight: primary.frame.height))
         let tint = tint()
         for item in dimmed {
@@ -1308,6 +1329,36 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             overlays[id] = nil
             overlay.hide()
         }
+    }
+
+    /// With several copies of an app running, the Dock doesn't say which item is whose, so dim
+    /// them only when every copy is hidden.
+    func itemsToDim(_ items: [DockIcon], hidden: Set<URL>) -> [DockIcon] {
+        let itemCounts = Dictionary(items.map { ($0.url, 1) }, uniquingKeysWith: +)
+        let hiddenCounts = Dictionary(hiddenApps.compactMap { $0.bundleURL.map { ($0.standardizedFileURL, 1) } }, uniquingKeysWith: +)
+        return items.filter {
+            hidden.contains($0.url) && (itemCounts[$0.url] == 1 || hiddenCounts[$0.url, default: 0] >= itemCounts[$0.url]!)
+        }
+    }
+
+    /// Apps hidden while the cursor is on the Dock are dimmed at once, at their magnified size.
+    func dimWhileFollowing(_ hidden: Set<URL>, primaryHeight: CGFloat) {
+        guard hidden.contains(where: { url in !overlays.keys.contains { $0.url == url } }) else { return }
+        let (list, items, _) = DockAX.appItems()
+        guard let list else { return }
+        updateRestLength(items.map(\.frame), list: list)
+        OverlayStrip.shared.setFrame(stripFrame(list: list, primaryHeight: primaryHeight))
+        for item in itemsToDim(items, hidden: hidden) where overlays[item.id] == nil {
+            log("follow: adding \(item.url.lastPathComponent)")
+            let overlay = Overlay(url: item.url)
+            overlays[item.id] = overlay
+            elements[item.id] = item.element
+            overlay.update(frame: liveIconRect(for: item.frame, list: list, primaryHeight: primaryHeight), tint: tint(),
+                           badge: resolvedBadge(url: item.url, reported: item.badge), instant: justHidden.contains(item.url))
+            overlay.beginLive(side: max(Settings.largeSize, Settings.tileSize), scale: followScale)
+            justHidden.remove(item.url)
+        }
+        probe = nil // the Dock may have moved since: read it again on the next check
     }
 
     /// Apps hidden since the last time their overlay was shown. Their overlay appears at full strength,
