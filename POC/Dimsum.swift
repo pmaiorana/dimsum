@@ -1165,7 +1165,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// The frames of these Dock items, while following. (Reading every item in the Dock took twice as long.)
     /// The Dock can move partway through a read, which leaves some icons with old positions. So the probe is
-    /// read first and again at the end: if it moved in between, or another item has become the probe, read again.
+    /// read first and again at the end: if it moved in between, read again.
     func liveFrames(_ wanted: [AXUIElement], along: CGFloat) -> [CGRect?] {
         func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
         var frames: [CGRect?] = []
@@ -1177,10 +1177,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             frames = wanted.map { el in first.map { CFEqual($0, el) } == true ? firstFrame : DockAX.frame(el) }
             let nearest = zip(wanted, frames).compactMap { el, f in f.map { (element: el, frame: $0) } }
                 .min { distance($0.frame) < distance($1.frame) }
-            let wasFirst = nearest.map { n in first.map { CFEqual($0, n.element) } == true } == true
             probe = nearest
-            guard let nearest else { return frames }
-            if wasFirst, DockAX.frame(nearest.element) == nearest.frame { return frames }
+            // The last probe was nearest the cursor a moment ago, so it still tells. Only with none is the read
+            // done again, with the new one first: reading again each time the probe changed doubled a read in five.
+            guard nearest != nil, let first, let firstFrame else {
+                if nearest == nil { return frames }
+                continue
+            }
+            if DockAX.frame(first) == firstFrame { return frames }
         }
         log("follow: still inconsistent after 3 reads")
         return frames
