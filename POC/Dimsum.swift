@@ -1003,7 +1003,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var followIdle = false
     var followStats: [Double] = [] // read times in ms, for the debug log
     // Also for the debug log: passes the last read took, reads repeated, checks that came late, when the last one ran.
-    var lastPasses = 0, followRepeats = 0, followLate = 0, lastFollowTick = 0.0, followWhole = 0, followQuick = 0
+    var lastPasses = 0, followRepeats = 0, followLate = 0, lastFollowTick = 0.0
 
     /// Keep the dimming on its icons while the Dock magnifies. The Dock moves icons several times per
     /// screen refresh, and the screen shows the last move. So check every 2 ms and follow every move:
@@ -1020,11 +1020,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         followRepeats = 0
         followLate = 0
         lastFollowTick = 0
-        followWhole = 0
-        followQuick = 0
-        followed = []
-        followList = nil
-        dockShifting = false
         // Without this macOS may delay a background app's timers.
         followActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
                                                                reason: "Following Dock magnification")
@@ -1061,11 +1056,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let activity = followActivity { ProcessInfo.processInfo.endActivity(activity) }
         followActivity = nil
         for o in overlays.values { o.endLive() }
-        followed = []
         let sorted = followStats.sorted()
         if let worst = sorted.last {
-            log(String(format: "follow stop reads=\(sorted.count) (whole=\(followWhole) quick=\(followQuick)) median=%.2f ms "
-                       + "worst=%.1f ms repeats=\(followRepeats) late=\(followLate)", sorted[sorted.count / 2], worst))
+            log(String(format: "follow stop reads=\(sorted.count) median=%.2f ms worst=%.1f ms repeats=\(followRepeats) late=\(followLate)",
+                       sorted[sorted.count / 2], worst))
         } else {
             log("follow stop reads=0")
         }
@@ -1123,121 +1117,73 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         lastChange = started
         lastDockMove = started
-        func giveUp() {
+        guard let primary = NSScreen.screens.first, let listElement = DockAX.list(),
+              let children = DockAX.attr(listElement, kAXChildrenAttribute) as? [AXUIElement],
+              let firstItem = children.first, let lastItem = children.last else {
             stopFollowing()
             hovering = false
-            refresh()
+            return refresh()
         }
-        guard let primary = NSScreen.screens.first, let listElement = DockAX.list() else { return giveUp() }
+        // Only the dimmed icons still in the Dock are read, plus its two end items: at least one of those
+        // isn't magnified, which gives the resting length and the Dock's exact position.
+        var present: [(overlay: Overlay, element: AXUIElement)] = []
+        for (id, overlay) in overlays {
+            if let el = elements[id], children.contains(where: { CFEqual($0, el) }) {
+                present.append((overlay, el))
+            } else {
+                overlay.hideNow() // its icon left the Dock, e.g. it's being dragged out
+            }
+        }
         // Cocoa and AX share the x axis; y is flipped.
         let along = edge == .bottom ? cursor.x : primary.frame.height - cursor.y
-        func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
-
-        // A quick read: only the dimmed icons near the cursor, and the Dock's end item away from it. The rest
-        // stay put as long as that end does (measured on macOS 27.3: nothing over 4.5 icons from the cursor moved).
-        var whole = probe == nil || followed.count < 2 || dockShifting || started - lastWholeFollow > 0.1
-        if !whole, let a = followed[followed.count - 2].frame, let b = followed[followed.count - 1].frame {
-            let far = distance(a) > distance(b) ? followed.count - 2 : followed.count - 1
-            let near = followed.indices.dropLast(2).filter { i in
-                followed[i].frame.map { distance($0) <= reach * restLength } ?? true
-            }
-            let indexes = [far] + near
-            let frames = liveFrames(indexes.map { followed[$0].element })
-            if frames[0] != followed[far].frame {
-                whole = true // the whole Dock is moving
-            } else {
-                for (i, frame) in zip(indexes, frames) { followed[i].frame = frame }
-                followQuick += 1
-            }
-        } else {
-            whole = true
-        }
-        // A whole read: every dimmed icon still in the Dock, and both end items. At least one end isn't
-        // magnified, which gives the resting length and the Dock's exact position.
-        if whole {
-            guard let children = DockAX.attr(listElement, kAXChildrenAttribute) as? [AXUIElement],
-                  let firstItem = children.first, let lastItem = children.last else { return giveUp() }
-            let before = followed
-            var now: [Followed] = []
-            for (id, overlay) in overlays {
-                if let el = elements[id], children.contains(where: { CFEqual($0, el) }) {
-                    now.append(Followed(overlay: overlay, element: el, frame: nil))
-                } else {
-                    overlay.hideNow() // its icon left the Dock, e.g. it's being dragged out
-                }
-            }
-            now.append(Followed(overlay: nil, element: firstItem, frame: nil))
-            now.append(Followed(overlay: nil, element: lastItem, frame: nil))
-            let frames = liveFrames(now.map(\.element))
-            for i in now.indices { now[i].frame = frames[i] }
-            // While an end moves (magnifying in or out, resizing, sliding), every read is a whole one.
-            dockShifting = before.count >= 2 && before.suffix(2).map(\.frame) != now.suffix(2).map(\.frame)
-            // The safety net: an icon that a quick read would have skipped must not have moved.
-            if !dockShifting, before.count >= 2 {
-                for item in now.dropLast(2) {
-                    guard let old = before.first(where: { $0.overlay === item.overlay })?.frame, let new = item.frame,
-                          old != new, distance(old) > reach * restLength, distance(new) > reach * restLength else { continue }
-                    log("follow: an icon \(distance(new) / restLength) icons from the cursor moved; reach \(reach) -> \(reach + 2)")
-                    reach += 2
-                    break
-                }
-            }
-            followed = now
-            guard let rawList = DockAX.frame(listElement) else { return giveUp() }
-            followList = rawList
-            lastWholeFollow = started
-            followWhole += 1
-            if restartIfEdgeChanged(rawList) { return }
-        }
+        let frames = liveFrames(present.map(\.element) + [firstItem, lastItem], along: along)
         if logging {
             let ms = (CACurrentMediaTime() - started) * 1000
             followStats.append(ms)
-            if ms > 4 { log(String(format: "follow: slow read %.1f ms passes=\(lastPasses) whole=\(whole)", ms)) }
+            if ms > 4 { log(String(format: "follow: slow read %.1f ms passes=\(lastPasses) icons=\(present.count)", ms)) }
         }
-        let known = followed.compactMap(\.frame)
-        guard let rawList = followList, !known.isEmpty else { return giveUp() }
-        probe = followed.compactMap { item in item.frame.map { (element: item.element, frame: $0) } }
-            .min { distance($0.frame) < distance($1.frame) }
+        let known = frames.compactMap { $0 }
+        guard let rawList = DockAX.frame(listElement), !known.isEmpty else {
+            stopFollowing()
+            hovering = false
+            return refresh()
+        }
+        if restartIfEdgeChanged(rawList) { return }
 
         updateRestLength(known, list: rawList)
         let list = exactList(rawList, frames: known)
         var moved = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for item in followed {
-            guard let overlay = item.overlay else { continue }
-            guard let frame = item.frame else { overlay.hideNow(); continue }
-            if overlay.placeLive(liveIconRect(for: frame, list: list, primaryHeight: primary.frame.height)) { moved = true }
+        for (item, frame) in zip(present, frames) {
+            guard let frame else { item.overlay.hideNow(); continue }
+            if item.overlay.placeLive(liveIconRect(for: frame, list: list, primaryHeight: primary.frame.height)) { moved = true }
         }
         CATransaction.commit()
         if moved, frozen { hideForFreeze() }
     }
 
-    /// A Dock item being followed: a dimmed icon, or one of the Dock's two end items (no overlay), with the
-    /// frame it had when last read.
-    struct Followed {
-        let overlay: Overlay?
-        let element: AXUIElement
-        var frame: CGRect?
-    }
-    var followed: [Followed] = [] // the dimmed icons, then the two ends
-    var followList: CGRect? // the Dock list's frame at the last whole read
-    var lastWholeFollow = 0.0
-    var dockShifting = false // an end item moved between the last two reads
-    var reach: CGFloat = 6 // a quick read covers dimmed icons within this many resting lengths of the cursor
-
     /// The frames of these Dock items, while following. (Reading every item in the Dock took twice as long.)
     /// The Dock can move partway through a read, which leaves some icons with old positions. So the probe is
-    /// read first and again at the end: if it moved in between, read again. It was nearest the cursor a moment
-    /// ago, so it still tells. (Reading again each time another icon became the probe doubled a read in five.)
-    func liveFrames(_ wanted: [AXUIElement]) -> [CGRect?] {
-        guard let first = probe?.element ?? wanted.first else { return [] }
+    /// read first and again at the end: if it moved in between, read again.
+    func liveFrames(_ wanted: [AXUIElement], along: CGFloat) -> [CGRect?] {
+        func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
         var frames: [CGRect?] = []
         for pass in 1...3 {
             lastPasses = pass
             if pass > 1 { followRepeats += 1 }
-            let firstFrame = DockAX.frame(first)
-            frames = wanted.map { CFEqual(first, $0) ? firstFrame : DockAX.frame($0) }
+            let first = probe?.element
+            let firstFrame = first.flatMap(DockAX.frame)
+            frames = wanted.map { el in first.map { CFEqual($0, el) } == true ? firstFrame : DockAX.frame(el) }
+            let nearest = zip(wanted, frames).compactMap { el, f in f.map { (element: el, frame: $0) } }
+                .min { distance($0.frame) < distance($1.frame) }
+            probe = nearest
+            // The last probe was nearest the cursor a moment ago, so it still tells. Only with none is the read
+            // done again, with the new one first: reading again each time the probe changed doubled a read in five.
+            guard nearest != nil, let first, let firstFrame else {
+                if nearest == nil { return frames }
+                continue
+            }
             if DockAX.frame(first) == firstFrame { return frames }
         }
         log("follow: still inconsistent after 3 reads")
