@@ -137,12 +137,22 @@ enum DockAX {
     }
 }
 
-/// Debug log to stderr (unbuffered), only when DIMSUM_LOG is set.
-let logging = ProcessInfo.processInfo.environment["DIMSUM_LOG"] != nil
-let logStart = Date()
+/// Debug log to stderr (unbuffered), only when DIMSUM_LOG is set. Set it to a file's path to add to that file
+/// instead, for a build that's left running.
+let logFile: String? = ProcessInfo.processInfo.environment["DIMSUM_LOG"].flatMap { $0.hasPrefix("/") ? $0 : nil }
+let logging: Bool = {
+    guard ProcessInfo.processInfo.environment["DIMSUM_LOG"] != nil else { return false }
+    if let logFile { freopen(logFile, "a", stderr); setvbuf(stderr, nil, _IONBF, 0) }
+    return true
+}()
+let logClock: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "MM-dd HH:mm:ss.SSS "
+    return f
+}()
 func log(_ s: @autoclosure () -> String) {
     guard logging else { return }
-    fputs(String(format: "%.3f ", Date().timeIntervalSince(logStart)) + s() + "\n", stderr)
+    fputs(logClock.string(from: Date()) + s() + "\n", stderr)
 }
 
 // MARK: - Settings
@@ -392,6 +402,10 @@ final class Overlay {
         let x = frame.minX.rounded(.down), y = frame.minY.rounded(.down)
         let outer = NSRect(x: x, y: y, width: (frame.maxX - x).rounded(.up), height: (frame.maxY - y).rounded(.up))
         let inner = frame.offsetBy(dx: -outer.minX, dy: -outer.minY)
+        // Dimming that's showing and jumps was in the wrong place until now.
+        if shown, abs(view.frame.minX - outer.minX) > 1 || abs(view.frame.minY - outer.minY) > 1 {
+            log("jump \(url.lastPathComponent): \(view.frame.origin) -> \(outer.origin)")
+        }
         if view.frame != outer { view.frame = outer }
         if view.iconRect != inner { view.iconRect = inner; view.needsDisplay = true }
     }
@@ -687,7 +701,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
         timer?.tolerance = 0.1 // lets macOS group wake-ups
         if logging {
-            Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Timer.scheduledTimer(withTimeInterval: logFile == nil ? 2 : 60, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 log("status mouseEvents=\(self.mouseEventCount) hovering=\(self.hovering) settling=\(self.settleTimer != nil) "
                     + "magnifies=\(Settings.magnifies) hoverRect=\(String(describing: self.hoverRect)) mouse=\(NSEvent.mouseLocation)")
@@ -737,9 +751,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let badge = (v?[0] as? String).flatMap { $0.isEmpty ? nil : $0 }
             overlays[id]?.setBadge(resolvedBadge(url: id.url, reported: badge))
             guard watching, let old = positions[id] else { continue }
-            guard let new = DockAX.point(v?[1]) else { lost = true; continue }
+            guard let new = DockAX.point(v?[1]) else {
+                log("watch: \(id.url.lastPathComponent) stopped answering")
+                lost = true
+                continue
+            }
             if abs(new.x - old.x) > 1 || abs(new.y - old.y) > 1 {
-                guard isBounce(from: old, to: new) else { moved = true; continue }
+                guard isBounce(from: old, to: new) else {
+                    if !moved {
+                        log("watch: \(id.url.lastPathComponent) moved \(old) -> \(new) mouse=\(NSEvent.mouseLocation) "
+                            + "enter=\(String(describing: enterRect)) active=\(NSApp.isActive) monitor=\(mouseMonitor != nil)")
+                    }
+                    moved = true
+                    continue
+                }
                 if bouncing[id] == nil {
                     log("bounce start: \(id.url.lastPathComponent)")
                     overlays[id]?.hide()
@@ -977,6 +1002,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastRestCheck = 0.0
     var followIdle = false
     var followStats: [Double] = [] // read times in ms, for the debug log
+    // Also for the debug log: passes the last read took, reads repeated, checks that came late, when the last one ran.
+    var lastPasses = 0, followRepeats = 0, followLate = 0, lastFollowTick = 0.0
 
     /// Keep the dimming on its icons while the Dock magnifies. The Dock moves icons several times per
     /// screen refresh, and the screen shows the last move. So check every 2 ms and follow every move:
@@ -990,6 +1017,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastChange = CACurrentMediaTime()
         lastDockMove = lastChange
         followStats = []
+        followRepeats = 0
+        followLate = 0
+        lastFollowTick = 0
         // Without this macOS may delay a background app's timers.
         followActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
                                                                reason: "Following Dock magnification")
@@ -1011,6 +1041,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func setFollowPace(idle: Bool) {
         guard let follower, idle != followIdle else { return }
         followIdle = idle
+        lastFollowTick = 0
         if idle {
             follower.schedule(deadline: .now() + 0.03, repeating: .milliseconds(30), leeway: .milliseconds(5))
         } else {
@@ -1026,7 +1057,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         followActivity = nil
         for o in overlays.values { o.endLive() }
         let sorted = followStats.sorted()
-        if let worst = sorted.last { log("follow stop reads=\(sorted.count) median=\(sorted[sorted.count / 2]) ms worst=\(worst) ms") }
+        if let worst = sorted.last {
+            log(String(format: "follow stop reads=\(sorted.count) median=%.2f ms worst=%.1f ms repeats=\(followRepeats) late=\(followLate)",
+                       sorted[sorted.count / 2], worst))
+        } else {
+            log("follow stop reads=0")
+        }
     }
 
     /// The Dock can be moved to another edge while it's being followed, and refreshes, which look for that,
@@ -1047,6 +1083,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let cursor = NSEvent.mouseLocation
         if cursor != lastCursor { lastCursor = cursor; lastChange = started }
         defer { setFollowPace(idle: started - lastChange > 0.3) }
+        if logging {
+            // Checks are due every 2 ms. One that comes late leaves the dimming behind its icon.
+            if !followIdle, lastFollowTick > 0, started - lastFollowTick > 0.02 {
+                followLate += 1
+                log(String(format: "follow: late check, %.1f ms after the last", (started - lastFollowTick) * 1000))
+            }
+            lastFollowTick = started
+        }
         let frozen = showDesktop.isAnimating()
         if let probe, DockAX.frame(probe.element) == probe.frame {
             guard started - max(lastDockMove, lastRestCheck) > 0.05 else { return }
@@ -1093,7 +1137,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Cocoa and AX share the x axis; y is flipped.
         let along = edge == .bottom ? cursor.x : primary.frame.height - cursor.y
         let frames = liveFrames(present.map(\.element) + [firstItem, lastItem], along: along)
-        if logging { followStats.append((CACurrentMediaTime() - started) * 1000) }
+        if logging {
+            let ms = (CACurrentMediaTime() - started) * 1000
+            followStats.append(ms)
+            if ms > 4 { log(String(format: "follow: slow read %.1f ms passes=\(lastPasses) icons=\(present.count)", ms)) }
+        }
         let known = frames.compactMap { $0 }
         guard let rawList = DockAX.frame(listElement), !known.isEmpty else {
             stopFollowing()
@@ -1121,7 +1169,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func liveFrames(_ wanted: [AXUIElement], along: CGFloat) -> [CGRect?] {
         func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
         var frames: [CGRect?] = []
-        for _ in 0..<3 {
+        for pass in 1...3 {
+            lastPasses = pass
+            if pass > 1 { followRepeats += 1 }
             let first = probe?.element
             let firstFrame = first.flatMap(DockAX.frame)
             frames = wanted.map { el in first.map { CFEqual($0, el) } == true ? firstFrame : DockAX.frame(el) }
