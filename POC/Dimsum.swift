@@ -107,6 +107,22 @@ enum DockAX {
         }
     }
 
+    /// Every Dock item's frame, for following magnification. The Dock can move partway through a read, which
+    /// leaves some icons with old positions. Items touch each other, so a gap or overlap means read again.
+    static func liveFrames(vertical: Bool) -> [(element: AXUIElement, frame: CGRect)] {
+        guard let list = list(), let children = attr(list, kAXChildrenAttribute) as? [AXUIElement] else { return [] }
+        var result: [(element: AXUIElement, frame: CGRect)] = []
+        for _ in 0..<3 {
+            result = children.compactMap { el in frame(el).map { (el, $0) } }
+            let consistent = zip(result, result.dropFirst()).allSatisfy { a, b in
+                abs(vertical ? b.frame.minY - a.frame.maxY : b.frame.minX - a.frame.maxX) < 0.1
+            }
+            if consistent { return result }
+        }
+        log("follow: still inconsistent after 3 reads")
+        return result
+    }
+
     static func position(_ el: AXUIElement) -> CGPoint? {
         guard let v = attr(el, kAXPositionAttribute), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
         var pt = CGPoint.zero
@@ -191,12 +207,51 @@ final class OverlayView: NSView {
     /// so the window is rounded outward and the icon is drawn at its exact fractional spot.
     var iconRect: NSRect = .zero
 
+    /// While the Dock magnifies, the icon is shown by this layer instead: a picture drawn once at full
+    /// size, which can be moved and resized every frame without redrawing.
+    private var live: CALayer?
+
+    func beginLive(side: CGFloat, scale: CGFloat) {
+        let pixels = Int((side * scale).rounded(.up))
+        guard live == nil, let ctx = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        let all = NSRect(x: 0, y: 0, width: pixels, height: pixels)
+        paint(icon: all, bounds: all)
+        NSGraphicsContext.restoreGraphicsState()
+        let new = CALayer()
+        new.contents = ctx.makeImage()
+        new.minificationFilter = .trilinear
+        new.frame = iconRect
+        layer?.addSublayer(new)
+        live = new
+        needsDisplay = true // clears the normal drawing
+    }
+
+    /// `frame` is in the superview's coordinates.
+    func placeLive(_ rect: NSRect) {
+        live?.frame = rect.offsetBy(dx: -frame.minX, dy: -frame.minY)
+    }
+
+    func endLive() {
+        guard let live else { return }
+        live.removeFromSuperlayer()
+        self.live = nil
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        if live == nil { paint(icon: iconRect, bounds: bounds) }
+    }
+
+    private func paint(icon iconRect: NSRect, bounds: NSRect) {
         guard let icon, let ctx = NSGraphicsContext.current?.cgContext else { return }
         // Icon shape (plus badge) as a mask, filled with the tint colour.
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
         icon.draw(in: iconRect)
-        if let badge { NSColor.black.setFill(); badgePath(for: badge).fill() }
+        if let badge { NSColor.black.setFill(); badgePath(for: badge, on: iconRect).fill() }
         ctx.setBlendMode(.sourceIn)
         ctx.setFillColor(tint.cgColor)
         ctx.fill(bounds)
@@ -205,7 +260,7 @@ final class OverlayView: NSView {
 
     /// The Dock's badge: a circle 0.39× the icon size, flush with the icon's top-right corner
     /// (measured on macOS 27). Longer text widens it into a pill that grows to the left (estimated).
-    func badgePath(for text: String) -> NSBezierPath {
+    func badgePath(for text: String, on iconRect: NSRect) -> NSBezierPath {
         let d = iconRect.width * 0.39
         let font = NSFont.systemFont(ofSize: d * 0.6, weight: .medium)
         let textWidth = (text as NSString).size(withAttributes: [.font: font]).width
@@ -289,6 +344,15 @@ final class Overlay {
         let inner = frame.offsetBy(dx: -outer.minX, dy: -outer.minY)
         if view.frame != outer { view.frame = outer }
         if view.iconRect != inner { view.iconRect = inner; view.needsDisplay = true }
+    }
+
+    func beginLive(side: CGFloat, scale: CGFloat) { view.beginLive(side: side + 2 * Self.bleed, scale: scale) }
+    func endLive() { view.endLive() }
+
+    /// Like `place`, for every frame while the Dock magnifies.
+    func placeLive(_ iconFrame: NSRect) {
+        let origin = OverlayStrip.shared.origin
+        view.placeLive(iconFrame.insetBy(dx: -Self.bleed, dy: -Self.bleed).offsetBy(dx: -origin.x, dy: -origin.y))
     }
 
     // DIMSUM_FADE_IN / DIMSUM_FADE_OUT override the fade lengths in seconds, for testing.
@@ -430,6 +494,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settleTimer?.invalidate()
             settleTimer = nil
         }
+        if !needed { stopFollowing() }
     }
 
     func updateCursorWatch() {
@@ -511,7 +576,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var settingsWindow: NSWindow?
     var enabled = true
 
-    // Magnification: overlays hide while the cursor is over the Dock, and come back once icons stop moving.
+    // Magnification: overlays follow their icons while the cursor is over the Dock.
     var hoverRect: NSRect? // Cocoa coordinates; Dock area plus room for magnified icons
     var enterRect: NSRect? // Cocoa coordinates; unmagnified Dock area plus the approach margin
     /// Which screen edge the Dock is on, from its frame (not the saved preference, which can be stale).
@@ -576,7 +641,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func tick() {
         guard trusted else { return }
         if DockAX.dockPID != observedPID { DockAX.invalidate(); observeDock(); return refresh() }
-        guard enabled, !hovering, settleTimer == nil else { return }
+        guard enabled, !hovering, !following, settleTimer == nil else { return }
         if Date().timeIntervalSince(lastScan) > Self.backstopInterval {
             DockAX.recheckPID() // a change is picked up on the next tick
             rescanHidden()
@@ -619,7 +684,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func checkMotion() {
-        guard !hovering, settleTimer == nil, !checkingHides, let (element, old) = watched,
+        guard !hovering, !following, settleTimer == nil, !checkingHides, let (element, old) = watched,
               let new = DockAX.position(element) else { return }
         if abs(new.x - old.x) > 1 || abs(new.y - old.y) > 1 {
             dockWillAnimate(reason: "dock moving", evenWithoutOverlays: true)
@@ -677,30 +742,111 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settleTimer?.invalidate()
         settleTimer = nil
         if over {
-            for o in overlays.values { o.hide() }
-            followIconsDuringFade()
-        } else {
+            startFollowing()
+        } else if !following {
             waitForDockToSettle()
-        }
+        } // otherwise following ends by itself once the Dock has shrunk back
     }
 
-    /// Magnification starts moving icons as the fade-out begins. Keep overlays on their icons
-    /// until the fade ends, so they don't visibly slide out of place.
-    func followIconsDuringFade() {
-        guard let primary = NSScreen.screens.first else { return }
-        let started = Date()
-        settleTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] t in
-            guard let self, self.hovering, Date().timeIntervalSince(started) < Overlay.fadeOut + 0.05 else {
-                t.invalidate()
-                if self?.hovering == true { self?.settleTimer = nil }
-                return
+    // MARK: Following magnification
+
+    var follower: DispatchSourceTimer?
+    var followActivity: NSObjectProtocol?
+    var following: Bool { follower != nil }
+    var restLength: CGFloat = 0 // an app item's length along the Dock, unmagnified
+    var probe: (element: AXUIElement, frame: CGRect)? // the icon nearest the cursor, which moves whenever any does
+    var lastCursor = NSPoint.zero
+    var lastChange = 0.0 // when an icon or the cursor last moved
+    var lastCheck = 0.0
+    var followStats: [Double] = [] // read times in ms, for the debug log
+
+    /// Keep the dimming on its icons while the Dock magnifies. The Dock moves icons several times per
+    /// screen refresh, and the screen shows the last move. So check every 2 ms and follow every move:
+    /// once per refresh left the dimming behind by a varying amount, which looked jittery.
+    func startFollowing() {
+        guard !following, restLength > 0 else { return }
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.screens[0]
+        for o in overlays.values { o.beginLive(side: max(Settings.largeSize, Settings.tileSize), scale: screen.backingScaleFactor) }
+        probe = nil
+        lastChange = CACurrentMediaTime()
+        followStats = []
+        // Without this macOS may delay a background app's timers.
+        followActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                                                               reason: "Following Dock magnification")
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(2), leeway: .nanoseconds(0))
+        timer.setEventHandler { [weak self] in self?.followDock() }
+        follower = timer
+        timer.resume()
+        log("follow start")
+    }
+
+    func stopFollowing() {
+        guard let timer = follower else { return }
+        timer.cancel()
+        follower = nil
+        if let activity = followActivity { ProcessInfo.processInfo.endActivity(activity) }
+        followActivity = nil
+        for o in overlays.values { o.endLive() }
+        let sorted = followStats.sorted()
+        if let worst = sorted.last { log("follow stop reads=\(sorted.count) median=\(sorted[sorted.count / 2]) ms worst=\(worst) ms") }
+    }
+
+    func followDock() {
+        let started = CACurrentMediaTime()
+        let cursor = NSEvent.mouseLocation
+        if cursor != lastCursor { lastCursor = cursor; lastChange = started }
+        // Nothing has moved for a while: look less often.
+        if started - lastChange > 0.3, started - lastCheck < 0.03 { return }
+        lastCheck = started
+        if let probe, DockAX.frame(probe.element) == probe.frame {
+            if !hovering, started - lastChange > 0.05 {
+                lastChange = started // if it's not at rest, look again in 0.05 s
+                if dockAtRest(DockAX.appItems().items) {
+                    stopFollowing()
+                    refresh()
+                }
             }
-            let (list, items, _) = DockAX.appItems()
-            guard let list else { return }
-            for item in items {
-                self.overlays[item.id]?.place(self.iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height))
-            }
+            return
         }
+        lastChange = started
+        let items = DockAX.liveFrames(vertical: edge != .bottom)
+        if logging { followStats.append((CACurrentMediaTime() - started) * 1000) }
+        guard let primary = NSScreen.screens.first, let listElement = DockAX.list(), let list = DockAX.frame(listElement),
+              !items.isEmpty else {
+            stopFollowing()
+            hovering = false
+            return refresh()
+        }
+        // Cocoa and AX share the x axis; y is flipped.
+        let along = edge == .bottom ? cursor.x : primary.frame.height - cursor.y
+        func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
+        probe = items.min { distance($0.frame) < distance($1.frame) }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (id, overlay) in overlays {
+            guard let el = elements[id], let item = items.first(where: { CFEqual($0.element, el) }) else {
+                overlay.hideNow() // its icon left the Dock, e.g. it's being dragged out
+                continue
+            }
+            overlay.placeLive(liveIconRect(for: item.frame, list: list, primaryHeight: primary.frame.height))
+        }
+        CATransaction.commit()
+    }
+
+    /// Where a magnified icon is. It grows away from the screen edge, and the spacing around it doesn't grow.
+    func liveIconRect(for f: CGRect, list: CGRect, primaryHeight: CGFloat) -> NSRect {
+        let gap = restLength * 4 / (Settings.tileSize + 4)
+        let restSide = restLength - gap
+        let side = (edge == .bottom ? f.width : f.height) - gap
+        var x: CGFloat, yTop: CGFloat
+        switch edge {
+        case .bottom: x = f.midX - side / 2; yTop = (list.midY + Self.acrossOffset - restSide / 2).rounded() + restSide - side
+        case .right: x = (list.midX + Self.acrossOffset - restSide / 2).rounded() + restSide - side; yTop = f.midY - side / 2
+        case .left: x = (list.midX - Self.acrossOffset - restSide / 2).rounded(); yTop = f.midY - side / 2
+        }
+        return NSRect(x: x, y: primaryHeight - yTop - side, width: side, height: side)
     }
 
     /// An app can be launched already hidden.
@@ -799,7 +945,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// `evenWithoutOverlays`: also hold back an overlay that's about to appear.
     func dockWillAnimate(reason: String, evenWithoutOverlays: Bool = false) {
-        guard evenWithoutOverlays || !overlays.isEmpty, !hovering else { return }
+        guard evenWithoutOverlays || !overlays.isEmpty, !hovering, !following else { return }
         log("dock animating: \(reason)")
         settleTimer?.invalidate()
         settleTimer = nil
@@ -1015,8 +1161,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stopWatchingMotion()
             return removeAll()
         }
-        // While hovering or settling, overlays stay hidden; positions are in flux.
-        guard !hovering, settleTimer == nil, !checkingHides else { return }
+        // Clicking a dimmed icon undims it at once, even while the Dock is magnified.
+        if following {
+            for (id, overlay) in overlays where !hidden.contains(id.url) {
+                overlays[id] = nil
+                overlay.hideNow()
+            }
+        }
+        // While following or settling, positions are in flux.
+        guard !hovering, !following, settleTimer == nil, !checkingHides else { return }
 
         pendingRefresh?.cancel()
         lastSignature = DockAX.signature()
@@ -1032,7 +1185,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
         if canSlide || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
         if let list { edge = Self.edge(of: list, primary: primary.frame) }
-        // Hide-on-hover is only needed when magnification moves icons around.
+        // Following is only needed when magnification moves icons around.
         hoverRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: true) : nil }
         enterRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: false) : nil }
         setCursorNeeded(enterRect != nil)
@@ -1053,6 +1206,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return waitForDockToSettle()
         }
 
+        if let first = items.first { restLength = edge == .bottom ? first.frame.width : first.frame.height }
         OverlayStrip.shared.setFrame(stripFrame(list: list, primaryHeight: primary.frame.height))
         let tint = tint()
         for item in dimmed {
