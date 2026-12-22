@@ -24,6 +24,7 @@ dimsum runs in the background. It doesn't change the Dock. It draws a tinted, cl
 It also handles:
 
 - **Magnification.** Overlays move and grow with their icons.
+- **Auto-hide.** Overlays slide in and out with the Dock.
 - **Apps joining or leaving the Dock.** When an app launches or quits, the Dock slides and resizes its icons. Overlays fade out and come back once the icons stop moving.
 - **Dock position and size.** Bottom, left and right, plus Docks that shrink to fit the screen.
 - **Badges.** Notification badges are dimmed with the icon.
