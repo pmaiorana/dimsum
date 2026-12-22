@@ -716,7 +716,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// or every few seconds as a backstop (e.g. icons reordered with magnification off).
     func tick() {
         guard trusted else { return }
-        if DockAX.dockPID != observedPID { DockAX.invalidate(); observeDock(); return refresh() }
+        if DockAX.dockPID != observedPID {
+            draggedOut = [] // every item went because the Dock restarted, not because of a drag
+            DockAX.invalidate()
+            observeDock()
+            return refresh()
+        }
         guard enabled, !hovering, !following, settleTimer == nil else { return }
         if Date().timeIntervalSince(lastScan) > Self.backstopInterval {
             DockAX.recheckPID() // a change is picked up on the next tick
@@ -748,8 +753,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var moved = false, lost = false // lost: needs a full read
         for (id, el) in elements {
             let v = DockAX.values(el, ["AXStatusLabel", kAXPositionAttribute])
-            let badge = (v?[0] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            overlays[id]?.setBadge(resolvedBadge(url: id.url, reported: badge))
+            if DockAX.point(v?[1]) != nil {
+                let badge = (v?[0] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                overlays[id]?.setBadge(resolvedBadge(url: id.url, reported: badge))
+            } else {
+                noteDragged(id.url) // its item is gone, which says nothing about its badge
+            }
             guard watching, let old = positions[id] else { continue }
             guard let new = DockAX.point(v?[1]) else {
                 log("watch: \(id.url.lastPathComponent) stopped answering")
@@ -1132,6 +1141,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 present.append((overlay, el))
             } else {
                 overlay.hideNow() // its icon left the Dock, e.g. it's being dragged out
+                noteDragged(id.url)
             }
         }
         // Cocoa and AX share the x axis; y is flipped.
@@ -1534,6 +1544,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // from the Dock's list (it is, mid-drag) or the Dock is off screen (auto-hide).
         for url in knownBadges.keys where !hidden.contains(url) { log("badge forgotten: \(url.lastPathComponent)") }
         knownBadges = knownBadges.filter { hidden.contains($0.key) }
+        draggedOut.formIntersection(hidden)
         justHidden.formIntersection(hidden)
         guard !hidden.isEmpty, let primary = NSScreen.screens.first else {
             setCursorNeeded(false)
@@ -1556,6 +1567,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastFullRead = Date()
         let (list, items, others, canSlide) = DockAX.appItems()
         let dimmed = itemsToDim(items, hidden: hidden)
+        if !items.isEmpty {
+            for url in knownBadges.keys where !items.contains(where: { $0.url == url }) { noteDragged(url) }
+        }
         elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
         bouncing = bouncing.filter { elements[$0.key] != nil }
         // A bouncing icon was read off its resting place: keep the place it had.
@@ -1670,16 +1684,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var knownBadges: [URL: String] = [:]
 
     /// After an icon is dragged out of the Dock and dropped back, the Dock can stop reporting the
-    /// badge it still draws, at the drop or some time later. So while an app stays hidden, a missing
-    /// badge is ignored and the last one reported is kept; it's forgotten when the app is unhidden.
-    /// If the badge really clears meanwhile, the leftover dimmed circle sits on the Dock background,
-    /// which the tint is chosen to match.
+    /// badge it still draws, at the drop or some time later. So once that has happened to an app, a missing
+    /// badge is ignored and the last one reported is kept, until the app is unhidden. For any other app a
+    /// missing badge has really cleared, e.g. its messages were read on a phone.
     func resolvedBadge(url: URL, reported: String?) -> String? {
-        if let reported {
-            knownBadges[url] = reported
-            return reported
-        }
+        if reported != nil || !draggedOut.contains(url) { knownBadges[url] = reported }
         return knownBadges[url]
+    }
+
+    /// Hidden apps whose item has been missing from the Dock since they were hidden.
+    var draggedOut: Set<URL> = []
+
+    func noteDragged(_ url: URL) {
+        if draggedOut.insert(url).inserted { log("left the Dock: \(url.lastPathComponent)") }
     }
 
     /// A wide Dock list is at the bottom; a tall one is on the side nearer its centre.
