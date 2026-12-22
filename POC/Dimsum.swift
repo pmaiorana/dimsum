@@ -95,10 +95,6 @@ enum DockAX {
         return "\(f) \(count)"
     }
 
-    static func badge(_ el: AXUIElement) -> String? {
-        (attr(el, "AXStatusLabel") as? String).flatMap { $0.isEmpty ? nil : $0 }
-    }
-
     /// Does the Dock hold any minimized windows?
     static func hasMinimizedItems() -> Bool {
         guard let list = list() else { return false }
@@ -107,24 +103,10 @@ enum DockAX {
         }
     }
 
-    /// Every Dock item's frame, for following magnification. The Dock can move partway through a read, which
-    /// leaves some icons with old positions. Items touch each other, so a gap or overlap means read again.
-    static func liveFrames(vertical: Bool) -> [(element: AXUIElement, frame: CGRect)] {
-        guard let list = list(), let children = attr(list, kAXChildrenAttribute) as? [AXUIElement] else { return [] }
-        var result: [(element: AXUIElement, frame: CGRect)] = []
-        for _ in 0..<3 {
-            result = children.compactMap { el in frame(el).map { (el, $0) } }
-            let consistent = zip(result, result.dropFirst()).allSatisfy { a, b in
-                abs(vertical ? b.frame.minY - a.frame.maxY : b.frame.minX - a.frame.maxX) < 0.1
-            }
-            if consistent { return result }
-        }
-        log("follow: still inconsistent after 3 reads")
-        return result
-    }
+    static func position(_ el: AXUIElement) -> CGPoint? { point(attr(el, kAXPositionAttribute)) }
 
-    static func position(_ el: AXUIElement) -> CGPoint? {
-        guard let v = attr(el, kAXPositionAttribute), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+    static func point(_ v: AnyObject?) -> CGPoint? {
+        guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
         var pt = CGPoint.zero
         return AXValueGetValue(v as! AXValue, .cgPoint, &pt) ? pt : nil
     }
@@ -527,8 +509,8 @@ final class Overlay {
 // MARK: - Controller
 
 final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    /// The global mouse watcher made this app's own menus stutter on hover, so it's off while the
-    /// settings window is in front.
+    /// The global mouse watcher made this app's own menus stutter on hover, so it's off while dimsum
+    /// is in front.
     func startMouseMonitor() {
         guard mouseMonitor == nil else { return }
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
@@ -545,19 +527,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// A plain timer doesn't fire during pop-up menu tracking, so it can't make the menus stutter.
     var cursorPoll: Timer?
 
-    var settingsInFront = false
     /// The cursor only matters while something is dimmed and the Dock magnifies.
     var cursorNeeded = false
 
-    func windowDidBecomeKey(_ notification: Notification) {
-        settingsInFront = true
-        updateCursorWatch()
-    }
+    /// In front means the app is active, with or without the settings window: an update alert counts too,
+    /// and dimsum stays active for a while after its last window closes.
+    func applicationDidBecomeActive(_ notification: Notification) { updateCursorWatch() }
 
-    func windowDidResignKey(_ notification: Notification) {
-        settingsInFront = false
+    func applicationDidResignActive(_ notification: Notification) {
         updateCursorWatch()
-        mouseMoved() // catch up on where the cursor went while the window was in front
+        mouseMoved() // catch up on where the cursor went while dimsum was in front
     }
 
     func setCursorNeeded(_ needed: Bool) {
@@ -576,10 +555,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func updateCursorWatch() {
-        if cursorNeeded, !settingsInFront { startMouseMonitor() } else { stopMouseMonitor() }
+        let inFront = NSApp.isActive
+        if cursorNeeded, !inFront { startMouseMonitor() } else { stopMouseMonitor() }
         cursorPoll?.invalidate()
         cursorPoll = nil
-        if cursorNeeded, settingsInFront {
+        if cursorNeeded, inFront {
             cursorPoll = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.mouseMoved() }
         }
     }
@@ -671,6 +651,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastSignature: String?
     var lastFullRead = Date.distantPast
     var elements: [ItemID: AXUIElement] = [:] // Dock items of dimmed apps, for badge checks
+    var positions: [ItemID: CGPoint] = [:] // where those items were at the last full read (AX coordinates)
     var axObserver: AXObserver?
     var observedPID: pid_t = 0
     var pendingRefresh: DispatchWorkItem?
@@ -743,10 +724,55 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         badgeTimer?.tolerance = 0.02
     }
 
+    /// The same read gives each dimmed icon's position. The Dock can move with no other sign: its edge, size or
+    /// screen changed, auto-hide was turned on, or a full-screen app took over. So an icon that moved, or stopped
+    /// answering (the Dock restarted), is handled here unless the motion timer is already watching.
+    ///
+    /// A bouncing icon (launching, or asking for attention) moves too, alone. Its dimming is hidden until it lands.
     func updateBadges() {
+        let watching = !hovering && !following && settleTimer == nil && !checkingHides
+        var moved = false, lost = false // lost: needs a full read
         for (id, el) in elements {
-            overlays[id]?.setBadge(resolvedBadge(url: id.url, reported: DockAX.badge(el)))
+            let v = DockAX.values(el, ["AXStatusLabel", kAXPositionAttribute])
+            let badge = (v?[0] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            overlays[id]?.setBadge(resolvedBadge(url: id.url, reported: badge))
+            guard watching, let old = positions[id] else { continue }
+            guard let new = DockAX.point(v?[1]) else { lost = true; continue }
+            if abs(new.x - old.x) > 1 || abs(new.y - old.y) > 1 {
+                guard isBounce(from: old, to: new) else { moved = true; continue }
+                if bouncing[id] == nil {
+                    log("bounce start: \(id.url.lastPathComponent)")
+                    overlays[id]?.hide()
+                }
+                bouncing[id] = 0
+            } else if let landed = bouncing[id] {
+                // It rests about a second between hops (measured on macOS 27.3), so wait 1.5 s in place.
+                if landed < 14 { bouncing[id] = landed + 1; continue }
+                log("bounce end: \(id.url.lastPathComponent)")
+                bouncing[id] = nil
+                lost = true // a full read shows it again, in place
+            }
         }
+        if lost { refresh() } else if moved, motionTimer == nil { dockMoved() }
+    }
+
+    /// Dimmed icons that are bouncing, with how many readings in a row each has been back in place.
+    var bouncing: [ItemID: Int] = [:]
+    var listOrigin: CGPoint? // the Dock list's position at the last full read (AX coordinates)
+
+    /// A bounce moves one icon across the Dock while the Dock itself stays put.
+    func isBounce(from old: CGPoint, to new: CGPoint) -> Bool {
+        guard abs(edge == .bottom ? new.x - old.x : new.y - old.y) <= 1, let was = listOrigin,
+              let list = DockAX.list(), let now = DockAX.position(list) else { return false }
+        return abs(now.x - was.x) <= 1 && abs(now.y - was.y) <= 1
+    }
+
+    func dockMoved() {
+        if Settings.autohides {
+            startFollowing() // shown by keyboard, say: follow it for as long as it's on screen
+            if following { return }
+        }
+        dockWillAnimate(reason: "dock moving", evenWithoutOverlays: true)
     }
 
     // Restoring a minimized window, a Handoff icon going away and auto-hide slide the Dock without early notice.
@@ -778,13 +804,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func checkMotion() {
         guard !hovering, !following, settleTimer == nil, !checkingHides, let (element, old) = watched,
               let new = DockAX.position(element) else { return }
-        if abs(new.x - old.x) > 1 || abs(new.y - old.y) > 1 {
-            if Settings.autohides {
-                startFollowing() // shown by keyboard, say: follow it for as long as it's on screen
-                if following { return }
-            }
-            dockWillAnimate(reason: "dock moving", evenWithoutOverlays: true)
-        }
+        if abs(new.x - old.x) > 1 || abs(new.y - old.y) > 1, !isBounce(from: old, to: new) { dockMoved() }
     }
 
     /// Listen for the Dock's own notifications: items added or removed, and the cursor moving
@@ -948,7 +968,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         log("follow: resting length \(restLength) -> \(exact)")
         restLength = exact
     }
-    var probe: (element: AXUIElement, frame: CGRect)? // the icon nearest the cursor, which moves whenever any does
+    /// Of the dimmed icons and the Dock's two end items, the one nearest the cursor: no dimmed icon moves unless
+    /// it does. (Magnification moves the icons near the cursor; anything else moves them all.)
+    var probe: (element: AXUIElement, frame: CGRect)?
     var lastCursor = NSPoint.zero
     var lastChange = 0.0 // when an icon or the cursor last moved
     var lastDockMove = 0.0
@@ -1051,34 +1073,67 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         lastChange = started
         lastDockMove = started
-        let items = DockAX.liveFrames(vertical: edge != .bottom)
+        guard let primary = NSScreen.screens.first, let listElement = DockAX.list(),
+              let children = DockAX.attr(listElement, kAXChildrenAttribute) as? [AXUIElement],
+              let firstItem = children.first, let lastItem = children.last else {
+            stopFollowing()
+            hovering = false
+            return refresh()
+        }
+        // Only the dimmed icons still in the Dock are read, plus its two end items: at least one of those
+        // isn't magnified, which gives the resting length and the Dock's exact position.
+        var present: [(overlay: Overlay, element: AXUIElement)] = []
+        for (id, overlay) in overlays {
+            if let el = elements[id], children.contains(where: { CFEqual($0, el) }) {
+                present.append((overlay, el))
+            } else {
+                overlay.hideNow() // its icon left the Dock, e.g. it's being dragged out
+            }
+        }
+        // Cocoa and AX share the x axis; y is flipped.
+        let along = edge == .bottom ? cursor.x : primary.frame.height - cursor.y
+        let frames = liveFrames(present.map(\.element) + [firstItem, lastItem], along: along)
         if logging { followStats.append((CACurrentMediaTime() - started) * 1000) }
-        guard let primary = NSScreen.screens.first, let listElement = DockAX.list(), let rawList = DockAX.frame(listElement),
-              !items.isEmpty else {
+        let known = frames.compactMap { $0 }
+        guard let rawList = DockAX.frame(listElement), !known.isEmpty else {
             stopFollowing()
             hovering = false
             return refresh()
         }
         if restartIfEdgeChanged(rawList) { return }
-        // Cocoa and AX share the x axis; y is flipped.
-        let along = edge == .bottom ? cursor.x : primary.frame.height - cursor.y
-        func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
-        probe = items.min { distance($0.frame) < distance($1.frame) }
 
-        updateRestLength(items.map(\.frame), list: rawList)
-        let list = exactList(rawList, frames: items.map(\.frame))
+        updateRestLength(known, list: rawList)
+        let list = exactList(rawList, frames: known)
         var moved = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for (id, overlay) in overlays {
-            guard let el = elements[id], let item = items.first(where: { CFEqual($0.element, el) }) else {
-                overlay.hideNow() // its icon left the Dock, e.g. it's being dragged out
-                continue
-            }
-            if overlay.placeLive(liveIconRect(for: item.frame, list: list, primaryHeight: primary.frame.height)) { moved = true }
+        for (item, frame) in zip(present, frames) {
+            guard let frame else { item.overlay.hideNow(); continue }
+            if item.overlay.placeLive(liveIconRect(for: frame, list: list, primaryHeight: primary.frame.height)) { moved = true }
         }
         CATransaction.commit()
         if moved, frozen { hideForFreeze() }
+    }
+
+    /// The frames of these Dock items, while following. (Reading every item in the Dock took twice as long.)
+    /// The Dock can move partway through a read, which leaves some icons with old positions. So the probe is
+    /// read first and again at the end: if it moved in between, or another item has become the probe, read again.
+    func liveFrames(_ wanted: [AXUIElement], along: CGFloat) -> [CGRect?] {
+        func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
+        var frames: [CGRect?] = []
+        for _ in 0..<3 {
+            let first = probe?.element
+            let firstFrame = first.flatMap(DockAX.frame)
+            frames = wanted.map { el in first.map { CFEqual($0, el) } == true ? firstFrame : DockAX.frame(el) }
+            let nearest = zip(wanted, frames).compactMap { el, f in f.map { (element: el, frame: $0) } }
+                .min { distance($0.frame) < distance($1.frame) }
+            let wasFirst = nearest.map { n in first.map { CFEqual($0, n.element) } == true } == true
+            probe = nearest
+            guard let nearest else { return frames }
+            if wasFirst, DockAX.frame(nearest.element) == nearest.frame { return frames }
+        }
+        log("follow: still inconsistent after 3 reads")
+        return frames
     }
 
     /// Where a magnified icon is. It grows away from the screen edge, and the spacing around it doesn't grow.
@@ -1118,6 +1173,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let app, app.activationPolicy != .regular, note.name != NSWorkspace.willLaunchApplicationNotification {
             return refresh()
         }
+        // While the Dock is followed its moves are tracked anyway, but a hidden app that quit must still be undimmed.
+        if hovering || following { return refresh() }
         dockWillAnimate(reason: "\(app?.localizedName ?? "?") \(note.name.rawValue)")
     }
 
@@ -1287,6 +1344,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .right: r.origin.x -= grow; r.size.width += grow
         case .bottom: r.size.height += grow
         }
+        // The same margin past both ends, in case the cursor coming in along the screen edge magnifies the end
+        // icons before it reaches the list. (The magnified area below already runs the whole edge.)
+        if !magnified {
+            r = edge == .bottom ? r.insetBy(dx: -Self.approachMargin, dy: 0) : r.insetBy(dx: 0, dy: -Self.approachMargin)
+        }
         // The Dock floats a few points off the screen edge, but the cursor in that gap still
         // magnifies it. Extend the area to the screen edge on the Dock's side.
         let centre = NSPoint(x: r.midX, y: r.midY)
@@ -1441,6 +1503,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let (list, items, others, canSlide) = DockAX.appItems()
         let dimmed = itemsToDim(items, hidden: hidden)
         elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
+        bouncing = bouncing.filter { elements[$0.key] != nil }
+        // A bouncing icon was read off its resting place: keep the place it had.
+        positions = Dictionary(uniqueKeysWithValues: dimmed.map { item in
+            (item.id, bouncing[item.id] != nil ? positions[item.id] ?? item.frame.origin : item.frame.origin)
+        })
+        listOrigin = list?.origin
         if canSlide || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
         if let list {
             let new = Self.edge(of: list, primary: primary.frame)
@@ -1493,6 +1561,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for item in dimmed {
             let overlay = overlays[item.id] ?? Overlay(url: item.url)
             overlays[item.id] = overlay
+            if bouncing[item.id] != nil { continue } // shown again once it lands
             overlay.update(frame: iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height), tint: tint,
                            badge: resolvedBadge(url: item.url, reported: item.badge),
                            instant: justHidden.contains(item.url))
@@ -1591,6 +1660,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for o in overlays.values { o.hide() }
         overlays.removeAll()
         elements.removeAll()
+        positions.removeAll()
+        bouncing.removeAll()
     }
 }
 
