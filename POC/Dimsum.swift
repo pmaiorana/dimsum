@@ -130,24 +130,28 @@ enum DockAX {
     }
 
     /// App items in the Dock, the Dock list's own frame, and whether it holds minimized windows or a Handoff icon,
-    /// which can make it slide without notice. One round trip per item.
-    static func appItems() -> (list: CGRect?, items: [DockIcon], canSlide: Bool) {
-        guard let list = list(), let listFrame = frame(list) else { invalidate(); return (nil, [], false) }
+    /// which can make it slide without notice. `others` is the frames of everything else: folders, minimized
+    /// windows, the Trash and separators. One round trip per item.
+    static func appItems() -> (list: CGRect?, items: [DockIcon], others: [CGRect], canSlide: Bool) {
+        guard let list = list(), let listFrame = frame(list) else { invalidate(); return (nil, [], [], false) }
         let names = [kAXSubroleAttribute, kAXURLAttribute, kAXPositionAttribute, kAXSizeAttribute, "AXStatusLabel"]
         var copies: [URL: Int] = [:]
         var canSlide = false
+        var others: [CGRect] = []
         let items = (attr(list, kAXChildrenAttribute) as? [AXUIElement] ?? []).compactMap { el -> DockIcon? in
             guard let v = values(el, names) else { return nil }
             if ["AXMinimizedWindowDockItem", "AXHandoffDockItem"].contains(v[0] as? String) { canSlide = true }
-            guard v[0] as? String == "AXApplicationDockItem",
-                  let url = (v[1] as? URL)?.standardizedFileURL,
-                  let f = frame(position: v[2], size: v[3]) else { return nil }
+            guard let f = frame(position: v[2], size: v[3]) else { return nil }
+            guard v[0] as? String == "AXApplicationDockItem", let url = (v[1] as? URL)?.standardizedFileURL else {
+                others.append(f)
+                return nil
+            }
             let badge = (v[4] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let copy = copies[url, default: 0]
             copies[url] = copy + 1
             return DockIcon(element: el, id: ItemID(url: url, copy: copy), frame: f, badge: badge)
         }
-        return (listFrame, items, canSlide)
+        return (listFrame, items, others, canSlide)
     }
 }
 
@@ -790,6 +794,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func mouseMoved() {
         guard cursorNeeded else { return }
         mouseEventCount += 1
+        if following { setFollowPace(idle: false) }
         // Enter on the smaller area (unmagnified Dock), leave on the larger one (magnified Dock),
         // so the trigger strip above an idle Dock stays small.
         let over = (hovering ? hoverRect : enterRect)?.contains(NSEvent.mouseLocation) ?? false
@@ -856,7 +861,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var probe: (element: AXUIElement, frame: CGRect)? // the icon nearest the cursor, which moves whenever any does
     var lastCursor = NSPoint.zero
     var lastChange = 0.0 // when an icon or the cursor last moved
-    var lastCheck = 0.0
+    var followIdle = false
     var followStats: [Double] = [] // read times in ms, for the debug log
 
     /// Keep the dimming on its icons while the Dock magnifies. The Dock moves icons several times per
@@ -874,11 +879,24 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         followActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
                                                                reason: "Following Dock magnification")
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(2), leeway: .nanoseconds(0))
         timer.setEventHandler { [weak self] in self?.followDock() }
         follower = timer
+        followIdle = true
+        setFollowPace(idle: false)
         timer.resume()
         log("follow start")
+    }
+
+    /// The cursor can rest at the Dock's edge for hours, so check less often when nothing moves. Still often
+    /// enough for `ShowDesktopDetector`, which needs readings less than 50 ms apart.
+    func setFollowPace(idle: Bool) {
+        guard let follower, idle != followIdle else { return }
+        followIdle = idle
+        if idle {
+            follower.schedule(deadline: .now() + 0.03, repeating: .milliseconds(30), leeway: .milliseconds(5))
+        } else {
+            follower.schedule(deadline: .now(), repeating: .milliseconds(2), leeway: .nanoseconds(0))
+        }
     }
 
     func stopFollowing() {
@@ -896,14 +914,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let started = CACurrentMediaTime()
         let cursor = NSEvent.mouseLocation
         if cursor != lastCursor { lastCursor = cursor; lastChange = started }
+        defer { setFollowPace(idle: started - lastChange > 0.3) }
         let frozen = showDesktop.isAnimating()
-        // Nothing has moved for a while: look less often.
-        if started - lastChange > 0.3, started - lastCheck < 0.03 { return }
-        lastCheck = started
         if let probe, DockAX.frame(probe.element) == probe.frame {
             if !hovering, started - lastChange > 0.05 {
                 lastChange = started // if it's not at rest, look again in 0.05 s
-                if dockAtRest(DockAX.appItems().items) {
+                let (_, items, others, _) = DockAX.appItems()
+                if dockAtRest(items, others: others) {
                     stopFollowing()
                     refresh()
                 }
@@ -1072,7 +1089,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Past the timeout the Dock is still magnified (e.g. frozen mid-drag): check less often.
             tick += 1
             if Date().timeIntervalSince(started) > timeout, tick % 6 != 0 { return }
-            let (list, items, _) = DockAX.appItems()
+            let (list, items, others, _) = DockAX.appItems()
             if followDuringFade, Date().timeIntervalSince(started) < Overlay.fadeOut + 0.05,
                let list, let primary = NSScreen.screens.first {
                 for item in items {
@@ -1085,7 +1102,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let elapsed = Date().timeIntervalSince(started)
             // Never show over a magnified Dock: dragging an icon out freezes it magnified, and the
             // icons stop moving while still enlarged and raised.
-            guard self.dockAtRest(items) else { return }
+            guard self.dockAtRest(items, others: others) else { return }
             if (stableCount >= stableFrames && elapsed >= minimumWait) || elapsed > timeout {
                 t.invalidate()
                 self.settleTimer = nil
@@ -1107,10 +1124,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// Unmagnified, every app item has the same length along the Dock; magnified, they differ.
-    func dockAtRest(_ items: [DockIcon]) -> Bool {
-        let lengths = items.map { edge == .bottom ? $0.frame.width : $0.frame.height }
-        guard let lo = lengths.min(), let hi = lengths.max() else { return true }
+    /// Unmagnified, every app item has the same length along the Dock, and nothing is longer. Folders and the
+    /// Trash count too: magnifying only those still pushes the apps aside, e.g. while a folder's menu is open.
+    func dockAtRest(_ items: [DockIcon], others: [CGRect]) -> Bool {
+        func length(_ f: CGRect) -> CGFloat { edge == .bottom ? f.width : f.height }
+        let lengths = items.map { length($0.frame) }
+        guard let lo = lengths.min(), let hi = (lengths + others.map(length)).max() else { return true }
+        if hi - lo > 1 { log("not at rest: \(lo) to \(hi)") }
         return hi - lo <= 1
     }
 
@@ -1279,7 +1299,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pendingRefresh?.cancel()
         lastSignature = DockAX.signature()
         lastFullRead = Date()
-        let (list, items, canSlide) = DockAX.appItems()
+        let (list, items, others, canSlide) = DockAX.appItems()
         let dimmed = itemsToDim(items, hidden: hidden)
         elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
         if canSlide || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
@@ -1306,7 +1326,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return removeAll()
         }
         // Dock still magnified (e.g. an icon is being dragged out): wait until it shrinks back.
-        if !dockAtRest(items) {
+        if !dockAtRest(items, others: others) {
             for o in overlays.values { o.hide() }
             return waitForDockToSettle()
         }
@@ -1344,7 +1364,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Apps hidden while the cursor is on the Dock are dimmed at once, at their magnified size.
     func dimWhileFollowing(_ hidden: Set<URL>, primaryHeight: CGFloat) {
         guard hidden.contains(where: { url in !overlays.keys.contains { $0.url == url } }) else { return }
-        let (list, items, _) = DockAX.appItems()
+        let (list, items, _, _) = DockAX.appItems()
         guard let list else { return }
         updateRestLength(items.map(\.frame), list: list)
         OverlayStrip.shared.setFrame(stripFrame(list: list, primaryHeight: primaryHeight))
