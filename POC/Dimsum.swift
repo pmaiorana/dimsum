@@ -748,6 +748,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !hovering, !following, settleTimer == nil, !checkingHides, let (element, old) = watched,
               let new = DockAX.position(element) else { return }
         if abs(new.x - old.x) > 1 || abs(new.y - old.y) > 1 {
+            if Settings.autohides {
+                startFollowing() // shown by keyboard, say: follow it for as long as it's on screen
+                if following { return }
+            }
             dockWillAnimate(reason: "dock moving", evenWithoutOverlays: true)
         }
     }
@@ -837,6 +841,61 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // MARK: Auto-hide
+
+    /// How far out (toward the screen edge) a rectangle reaches. AX coordinates.
+    func outer(_ r: CGRect) -> CGFloat {
+        switch edge {
+        case .bottom: return r.maxY
+        case .right: return r.maxX
+        case .left: return -r.minX
+        }
+    }
+
+    func movedOut(_ r: CGRect, by d: CGFloat) -> CGRect {
+        switch edge {
+        case .bottom: return r.offsetBy(dx: 0, dy: d)
+        case .right: return r.offsetBy(dx: d, dy: 0)
+        case .left: return r.offsetBy(dx: -d, dy: 0)
+        }
+    }
+
+    /// The screens in AX coordinates.
+    var screensAX: [CGRect] {
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        return NSScreen.screens.map { CGRect(x: $0.frame.minX, y: top - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height) }
+    }
+
+    /// How much of the Dock's thickness is on screen: 0 when auto-hidden, 1 when shown.
+    func visibleFraction(_ list: CGRect) -> CGFloat {
+        screensAX.map { s in
+            let r = s.intersection(list)
+            return r.isNull ? 0 : edge == .bottom ? r.height / list.height : r.width / list.width
+        }.max() ?? 0
+    }
+
+    /// Where an auto-hiding Dock is once it's fully shown: this far from the screen edge (measured on macOS 27).
+    static let shownGap: CGFloat = 10
+    func shownList(_ list: CGRect) -> CGRect {
+        guard Settings.autohides,
+              let screen = screensAX.min(by: { abs(outer($0) - outer(list)) < abs(outer($1) - outer(list)) }) else { return list }
+        return movedOut(list, by: min(0, outer(screen) - Self.shownGap - outer(list)))
+    }
+
+    /// How much further out icons' item frames reach than the Dock's own frame. nil until read while it's hidden.
+    var itemOverhang: CGFloat?
+
+    /// While an auto-hiding Dock slides, its own frame is rounded and can be a step behind its icons.
+    /// So work out where it is from an icon that isn't magnified.
+    func exactList(_ list: CGRect, frames: [CGRect]) -> CGRect {
+        guard Settings.autohides, let itemOverhang else { return list }
+        func length(_ f: CGRect) -> CGFloat { edge == .bottom ? f.width : f.height }
+        guard let icon = frames.filter({ abs(length($0) - restLength) < 1.5 }).min(by: { length($0) < length($1) }) else { return list }
+        var position = outer(icon) - itemOverhang
+        if abs(position - position.rounded()) < 0.1 { position = position.rounded() }
+        return movedOut(list, by: position - outer(list))
+    }
+
     // MARK: Following magnification
 
     var follower: DispatchSourceTimer?
@@ -861,6 +920,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var probe: (element: AXUIElement, frame: CGRect)? // the icon nearest the cursor, which moves whenever any does
     var lastCursor = NSPoint.zero
     var lastChange = 0.0 // when an icon or the cursor last moved
+    var lastDockMove = 0.0
+    var lastRestCheck = 0.0
     var followIdle = false
     var followStats: [Double] = [] // read times in ms, for the debug log
 
@@ -874,6 +935,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for o in overlays.values { o.beginLive(side: max(Settings.largeSize, Settings.tileSize), scale: followScale) }
         probe = nil
         lastChange = CACurrentMediaTime()
+        lastDockMove = lastChange
         followStats = []
         // Without this macOS may delay a background app's timers.
         followActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
@@ -885,6 +947,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setFollowPace(idle: false)
         timer.resume()
         log("follow start")
+        // An auto-hidden Dock has no overlays yet. Add them now, so they slide in with it.
+        if Settings.autohides, enabled, trusted, let primary = NSScreen.screens.first {
+            dimWhileFollowing(hiddenURLs, primaryHeight: primary.frame.height)
+        }
     }
 
     /// The cursor can rest at the Dock's edge for hours, so check less often when nothing moves. Still often
@@ -917,10 +983,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         defer { setFollowPace(idle: started - lastChange > 0.3) }
         let frozen = showDesktop.isAnimating()
         if let probe, DockAX.frame(probe.element) == probe.frame {
-            if !hovering, started - lastChange > 0.05 {
-                lastChange = started // if it's not at rest, look again in 0.05 s
-                let (_, items, others, _) = DockAX.appItems()
-                if dockAtRest(items, others: others) {
+            guard started - max(lastDockMove, lastRestCheck) > 0.05 else { return }
+            if !hovering {
+                lastRestCheck = started
+                let (list, items, others, _) = DockAX.appItems()
+                if !dockAtRest(items, others: others) {
+                    lastChange = started // about to move, e.g. when a menu closes: keep checking often
+                } else if !Settings.autohides || list.map(visibleFraction) ?? 0 == 0 { // else it'll slide away soon
+                    stopFollowing()
+                    refresh()
+                }
+            } else if Settings.autohides, started - lastDockMove > 1, enterRect?.contains(cursor) != true {
+                // The cursor touched the edge, but the Dock never came, or it left without the cursor.
+                lastRestCheck = started
+                if let el = DockAX.list(), let list = DockAX.frame(el), visibleFraction(list) == 0 {
+                    hovering = false
                     stopFollowing()
                     refresh()
                 }
@@ -928,9 +1005,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         lastChange = started
+        lastDockMove = started
         let items = DockAX.liveFrames(vertical: edge != .bottom)
         if logging { followStats.append((CACurrentMediaTime() - started) * 1000) }
-        guard let primary = NSScreen.screens.first, let listElement = DockAX.list(), let list = DockAX.frame(listElement),
+        guard let primary = NSScreen.screens.first, let listElement = DockAX.list(), let rawList = DockAX.frame(listElement),
               !items.isEmpty else {
             stopFollowing()
             hovering = false
@@ -941,7 +1019,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
         probe = items.min { distance($0.frame) < distance($1.frame) }
 
-        updateRestLength(items.map(\.frame), list: list)
+        updateRestLength(items.map(\.frame), list: rawList)
+        let list = exactList(rawList, frames: items.map(\.frame))
         var moved = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -961,11 +1040,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let gap = restLength * 4 / (Settings.tileSize + 4)
         let restSide = restLength - gap
         let side = (edge == .bottom ? f.width : f.height) - gap
+        // The Dock's position is whole points except while it slides (auto-hide). Round as if it were whole,
+        // so that the dimming slides smoothly and ends in the right place.
+        let start = edge == .bottom ? list.minY : list.minX
+        let part = start - start.rounded()
         var x: CGFloat, yTop: CGFloat
         switch edge {
-        case .bottom: x = f.midX - side / 2; yTop = (list.midY + Self.acrossOffset - restSide / 2).rounded() + restSide - side
-        case .right: x = (list.midX + Self.acrossOffset - restSide / 2).rounded() + restSide - side; yTop = f.midY - side / 2
-        case .left: x = (list.midX - Self.acrossOffset - restSide / 2).rounded(); yTop = f.midY - side / 2
+        case .bottom: x = f.midX - side / 2; yTop = (list.midY - part + Self.acrossOffset - restSide / 2).rounded() + part + restSide - side
+        case .right: x = (list.midX - part + Self.acrossOffset - restSide / 2).rounded() + part + restSide - side; yTop = f.midY - side / 2
+        case .left: x = (list.midX - part - Self.acrossOffset - restSide / 2).rounded() + part; yTop = f.midY - side / 2
         }
         return NSRect(x: x, y: primaryHeight - yTop - side, width: side, height: side)
     }
@@ -1138,6 +1221,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// magnification starts moving icons (a fast cursor can otherwise catch overlays out of place).
     static let approachMargin: CGFloat = 20
 
+    /// Where the cursor brings out an auto-hidden Dock: the very edge of its screen.
+    func edgeRect(list: CGRect, primaryHeight: CGFloat) -> NSRect {
+        let r = makeHoverRect(list: list, primaryHeight: primaryHeight, magnified: true), depth: CGFloat = 5
+        switch edge {
+        case .left: return NSRect(x: r.minX, y: r.minY, width: depth, height: r.height)
+        case .right: return NSRect(x: r.maxX - depth, y: r.minY, width: depth, height: r.height)
+        case .bottom: return NSRect(x: r.minX, y: r.minY, width: r.width, height: depth)
+        }
+    }
+
     /// The Dock's unmagnified frame, grown toward the screen centre by the approach margin, plus the
     /// extra size of magnified icons when `magnified` is true.
     func makeHoverRect(list: CGRect, primaryHeight: CGFloat, magnified: Bool) -> NSRect {
@@ -1304,9 +1397,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
         if canSlide || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
         if let list { edge = Self.edge(of: list, primary: primary.frame) }
-        // Following is only needed when magnification moves icons around.
-        hoverRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: true) : nil }
-        enterRect = list.flatMap { Settings.magnifies ? makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: false) : nil }
+        // Following is only needed when magnification or auto-hide moves icons around.
+        let shown = Settings.magnifies || Settings.autohides ? list.map(shownList) : nil
+        hoverRect = shown.map { makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: true) }
+        enterRect = shown.map {
+            Settings.autohides ? edgeRect(list: $0, primaryHeight: primary.frame.height)
+                : makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: false)
+        }
+        let atRest = dockAtRest(items, others: others)
+        if atRest, let list, let first = items.first {
+            restLength = edge == .bottom ? first.frame.width : first.frame.height
+            restPadding = (edge == .bottom ? list.height : list.width) - restLength
+            if Settings.autohides, visibleFraction(list) == 0 { itemOverhang = outer(first.frame) - outer(list) }
+        }
         // Nothing was dimmed until now, so the Dock may never have been read at rest. Icons away from the
         // cursor aren't magnified.
         if restLength == 0 { restLength = items.map { edge == .bottom ? $0.frame.width : $0.frame.height }.min() ?? 0 }
@@ -1315,26 +1418,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if following { dimWhileFollowing(hidden, primaryHeight: primary.frame.height) }
             return
         }
-        // Dock auto-hidden or off-screen: hide overlays.
-        let primaryAX = CGRect(origin: .zero, size: primary.frame.size)
-        let allScreensAX = NSScreen.screens.reduce(CGRect.null) { acc, s in
-            acc.union(CGRect(x: s.frame.minX, y: primary.frame.maxY - s.frame.maxY,
-                             width: s.frame.width, height: s.frame.height))
+        // An auto-hiding Dock is about to slide away again: follow it for as long as it's on screen.
+        if Settings.autohides, let list, visibleFraction(list) > 0 {
+            startFollowing()
+            if following { return }
         }
-        guard let list, allScreensAX.intersection(list).height >= list.height * 0.9 || primaryAX.contains(list) else {
+        // Dock auto-hidden or off-screen: hide overlays.
+        guard let list, visibleFraction(list) >= 0.9 else {
             for o in overlays.values { o.hideNow() } // nothing left under them to fade over
             return removeAll()
         }
         // Dock still magnified (e.g. an icon is being dragged out): wait until it shrinks back.
-        if !dockAtRest(items, others: others) {
+        if !atRest {
             for o in overlays.values { o.hide() }
             return waitForDockToSettle()
         }
 
-        if let first = items.first {
-            restLength = edge == .bottom ? first.frame.width : first.frame.height
-            restPadding = (edge == .bottom ? list.height : list.width) - restLength
-        }
         OverlayStrip.shared.setFrame(stripFrame(list: list, primaryHeight: primary.frame.height))
         let tint = tint()
         for item in dimmed {
@@ -1364,17 +1463,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Apps hidden while the cursor is on the Dock are dimmed at once, at their magnified size.
     func dimWhileFollowing(_ hidden: Set<URL>, primaryHeight: CGFloat) {
         guard hidden.contains(where: { url in !overlays.keys.contains { $0.url == url } }) else { return }
-        let (list, items, _, _) = DockAX.appItems()
-        guard let list else { return }
-        updateRestLength(items.map(\.frame), list: list)
-        OverlayStrip.shared.setFrame(stripFrame(list: list, primaryHeight: primaryHeight))
+        let (rawList, items, _, _) = DockAX.appItems()
+        guard let rawList else { return }
+        updateRestLength(items.map(\.frame), list: rawList)
+        let list = exactList(rawList, frames: items.map(\.frame))
+        let offScreen = Settings.autohides && visibleFraction(list) < 0.1 // no need to fade in
+        OverlayStrip.shared.setFrame(stripFrame(list: shownList(list), primaryHeight: primaryHeight))
         for item in itemsToDim(items, hidden: hidden) where overlays[item.id] == nil {
             log("follow: adding \(item.url.lastPathComponent)")
             let overlay = Overlay(url: item.url)
             overlays[item.id] = overlay
             elements[item.id] = item.element
             overlay.update(frame: liveIconRect(for: item.frame, list: list, primaryHeight: primaryHeight), tint: tint(),
-                           badge: resolvedBadge(url: item.url, reported: item.badge), instant: justHidden.contains(item.url))
+                           badge: resolvedBadge(url: item.url, reported: item.badge),
+                           instant: offScreen || justHidden.contains(item.url))
             overlay.beginLive(side: max(Settings.largeSize, Settings.tileSize), scale: followScale)
             justHidden.remove(item.url)
         }
