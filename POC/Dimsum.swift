@@ -297,6 +297,9 @@ final class OverlayStrip {
         if panel.frame != frame { panel.setFrame(frame, display: false) }
     }
 
+    /// Works even while Show Desktop animates, when macOS shows no changes to what's inside the window.
+    func setTransparent(_ on: Bool) { panel.alphaValue = on ? 0 : 1 }
+
     func add(_ view: NSView) {
         container.addSubview(view)
         if !panel.isVisible { panel.orderFrontRegardless() }
@@ -306,6 +309,50 @@ final class OverlayStrip {
     func remove(_ view: NSView) {
         view.removeFromSuperview()
         if container.subviews.isEmpty { panel.orderOut(nil) }
+    }
+}
+
+/// Notices Show Desktop animating, in or out. macOS sends no notice of it, but it pushes ordinary windows
+/// aside, so this is an invisible 1-point window to be pushed. (Set up this way it moves within ~25 ms of
+/// Show Desktop starting and not at all for Mission Control; measured on macOS 27.3.)
+final class ShowDesktopDetector {
+    private let panel: NSPanel
+    private var last: CGPoint?
+    private var lastRead = 0.0
+    private var lastMove = 0.0
+
+    init() {
+        let screen = NSScreen.screens.first?.frame ?? .zero
+        panel = NSPanel(contentRect: NSRect(x: screen.midX, y: screen.midY, width: 1, height: 1),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.alphaValue = 0
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.animationBehavior = .none
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
+        panel.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle] // not .stationary: it has to be pushed
+        panel.orderFrontRegardless()
+    }
+
+    /// Call often: it compares positions between calls. The last steps of the animation are up to 50 ms apart.
+    func isAnimating() -> Bool {
+        let now = CACurrentMediaTime()
+        if now - lastRead > 0.006 {
+            let position = read()
+            // A position from long ago says nothing about whether it's moving now.
+            if let last, let position, position != last, now - lastRead < 0.05 { lastMove = now }
+            last = position
+            lastRead = now
+        }
+        return now - lastMove < 0.1
+    }
+
+    /// Asks the window server, since AppKit doesn't know the window was pushed.
+    private func read() -> CGPoint? {
+        let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(panel.windowNumber)) as? [[String: Any]]
+        guard let bounds = info?.first?[kCGWindowBounds as String] as? [String: CGFloat],
+              let x = bounds["X"], let y = bounds["Y"] else { return nil }
+        return CGPoint(x: x, y: y)
     }
 }
 
@@ -347,18 +394,27 @@ final class Overlay {
     }
 
     func beginLive(side: CGFloat, scale: CGFloat) { view.beginLive(side: side + 2 * Self.bleed, scale: scale) }
-    func endLive() { view.endLive() }
+    func endLive() { view.endLive(); liveFrame = nil }
 
-    /// Like `place`, for every frame while the Dock magnifies.
-    func placeLive(_ iconFrame: NSRect) {
+    private var liveFrame: NSRect?
+
+    /// Like `place`, for every frame while the Dock magnifies. Returns whether it moved visibly.
+    @discardableResult func placeLive(_ iconFrame: NSRect) -> Bool {
+        let old = liveFrame ?? view.iconRect.offsetBy(dx: view.frame.minX + OverlayStrip.shared.origin.x,
+                                                      dy: view.frame.minY + OverlayStrip.shared.origin.y)
+            .insetBy(dx: Self.bleed, dy: Self.bleed)
+        liveFrame = iconFrame
         let origin = OverlayStrip.shared.origin
         view.placeLive(iconFrame.insetBy(dx: -Self.bleed, dy: -Self.bleed).offsetBy(dx: -origin.x, dy: -origin.y))
+        return abs(old.minX - iconFrame.minX) > 0.5 || abs(old.maxX - iconFrame.maxX) > 0.5
+            || abs(old.minY - iconFrame.minY) > 0.5 || abs(old.maxY - iconFrame.maxY) > 0.5
     }
 
     // DIMSUM_FADE_IN / DIMSUM_FADE_OUT override the fade lengths in seconds, for testing.
     static let fadeIn: TimeInterval = ProcessInfo.processInfo.environment["DIMSUM_FADE_IN"].flatMap(Double.init) ?? 0.16
     static let fadeOut: TimeInterval = ProcessInfo.processInfo.environment["DIMSUM_FADE_OUT"].flatMap(Double.init) ?? 0.16
     private var shown = false
+    var isShown: Bool { shown }
     private var fadeID = 0 // only the latest fade's completion counts
 
     /// What's on screen right now, including mid-fade.
@@ -633,6 +689,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.mouseEventCount = 0
             }
         }
+        _ = showDesktop
         checkPermission() // connects to the Dock, now or once permission is granted
     }
 
@@ -748,6 +805,33 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } // otherwise following ends by itself once the Dock has shrunk back
     }
 
+    // MARK: Show Desktop
+
+    /// While Show Desktop animates in or out (~0.45 s), macOS keeps showing our window as it was, though
+    /// the Dock's icons keep moving. Only changes to the window itself, like its transparency, get through.
+    lazy var showDesktop = ShowDesktopDetector()
+    var hiddenForFreeze = false
+
+    /// An icon moved while our window is frozen: hide the window until it can show the right place.
+    func hideForFreeze() {
+        guard !hiddenForFreeze else { return }
+        log("frozen: hiding")
+        hiddenForFreeze = true
+        OverlayStrip.shared.setTransparent(true)
+        Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { [weak self] t in
+            guard let self else { return t.invalidate() }
+            guard !self.showDesktop.isAnimating() else { return }
+            t.invalidate()
+            log("frozen: showing again")
+            self.hiddenForFreeze = false
+            let showing = self.overlays.values.filter(\.isShown)
+            for o in showing { o.hideNow() }
+            CATransaction.flush() // empty before it's visible, so the dimming fades in
+            OverlayStrip.shared.setTransparent(false)
+            for o in showing { o.show() }
+        }
+    }
+
     // MARK: Following magnification
 
     var follower: DispatchSourceTimer?
@@ -796,6 +880,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let started = CACurrentMediaTime()
         let cursor = NSEvent.mouseLocation
         if cursor != lastCursor { lastCursor = cursor; lastChange = started }
+        let frozen = showDesktop.isAnimating()
         // Nothing has moved for a while: look less often.
         if started - lastChange > 0.3, started - lastCheck < 0.03 { return }
         lastCheck = started
@@ -823,6 +908,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
         probe = items.min { distance($0.frame) < distance($1.frame) }
 
+        var moved = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (id, overlay) in overlays {
@@ -830,9 +916,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 overlay.hideNow() // its icon left the Dock, e.g. it's being dragged out
                 continue
             }
-            overlay.placeLive(liveIconRect(for: item.frame, list: list, primaryHeight: primary.frame.height))
+            if overlay.placeLive(liveIconRect(for: item.frame, list: list, primaryHeight: primary.frame.height)) { moved = true }
         }
         CATransaction.commit()
+        if moved, frozen { hideForFreeze() }
     }
 
     /// Where a magnified icon is. It grows away from the screen edge, and the spacing around it doesn't grow.
