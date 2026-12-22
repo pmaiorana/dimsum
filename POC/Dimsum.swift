@@ -214,24 +214,41 @@ final class OverlayView: NSView {
     /// While the Dock magnifies, the icon is shown by this layer instead: a picture drawn once at full
     /// size, which can be moved and resized every frame without redrawing.
     private var live: CALayer?
+    private var livePixels = 0
 
-    func beginLive(side: CGFloat, scale: CGFloat) {
-        let pixels = Int((side * scale).rounded(.up))
-        guard live == nil, let ctx = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+    private func livePicture() -> CGImage? {
+        let pixels = livePixels
+        guard let ctx = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
                                                space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+                                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
         let all = NSRect(x: 0, y: 0, width: pixels, height: pixels)
         paint(icon: all, bounds: all)
         NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    func beginLive(side: CGFloat, scale: CGFloat) {
+        guard live == nil else { return }
+        livePixels = Int((side * scale).rounded(.up))
+        guard let picture = livePicture() else { return }
         let new = CALayer()
-        new.contents = ctx.makeImage()
+        new.contents = picture
         new.minificationFilter = .trilinear
         new.frame = iconRect
         layer?.addSublayer(new)
         live = new
         needsDisplay = true // clears the normal drawing
+    }
+
+    /// The badge changed: draw the picture again.
+    func redrawLive() {
+        guard let live else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        live.contents = livePicture()
+        CATransaction.commit()
     }
 
     /// `frame` is in the superview's coordinates.
@@ -450,6 +467,7 @@ final class Overlay {
         log("badge \(url.lastPathComponent): \(view.badge ?? "none") -> \(badge ?? "none")")
         view.badge = badge
         view.needsDisplay = true
+        view.redrawLive()
     }
 
     func hide(then done: (() -> Void)? = nil) {
@@ -630,7 +648,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.setActivationPolicy(.accessory)
     }
 
-    var overlays: [ItemID: Overlay] = [:]
+    var overlays: [ItemID: Overlay] = [:] {
+        didSet { if overlays.isEmpty != oldValue.isEmpty { watchBadges(!overlays.isEmpty) } }
+    }
     var timer: Timer?
     var appearanceObservation: NSKeyValueObservation?
     var settingsWindow: NSWindow?
@@ -712,7 +732,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if DockAX.signature() != lastSignature || Date().timeIntervalSince(lastFullRead) > Self.backstopInterval {
             return refresh()
         }
-        // Badges change without notice: read just the dimmed apps' badges.
+    }
+
+    /// Badges change without notice, and a new one shows undimmed until it's noticed. So while anything is
+    /// dimmed, read just the dimmed apps' badges 10 times a second.
+    var badgeTimer: Timer?
+    func watchBadges(_ on: Bool) {
+        badgeTimer?.invalidate()
+        badgeTimer = on ? Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.updateBadges() } : nil
+        badgeTimer?.tolerance = 0.02
+    }
+
+    func updateBadges() {
         for (id, el) in elements {
             overlays[id]?.setBadge(resolvedBadge(url: id.url, reported: DockAX.badge(el)))
         }
