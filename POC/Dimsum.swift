@@ -976,6 +976,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let worst = sorted.last { log("follow stop reads=\(sorted.count) median=\(sorted[sorted.count / 2]) ms worst=\(worst) ms") }
     }
 
+    /// The Dock can be moved to another edge while it's being followed, and refreshes, which look for that,
+    /// wait until following ends. So start over.
+    func restartIfEdgeChanged(_ list: CGRect) -> Bool {
+        guard let primary = NSScreen.screens.first, Self.edge(of: list, primary: primary.frame) != edge else { return false }
+        log("follow: the Dock changed edge")
+        stopFollowing()
+        hovering = false
+        for o in overlays.values { o.hideNow() }
+        removeAll()
+        refresh()
+        return true
+    }
+
     func followDock() {
         let started = CACurrentMediaTime()
         let cursor = NSEvent.mouseLocation
@@ -987,6 +1000,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if !hovering {
                 lastRestCheck = started
                 let (list, items, others, _) = DockAX.appItems()
+                if let list, restartIfEdgeChanged(list) { return }
                 if !dockAtRest(items, others: others) {
                     lastChange = started // about to move, e.g. when a menu closes: keep checking often
                 } else if !Settings.autohides || list.map(visibleFraction) ?? 0 == 0 { // else it'll slide away soon
@@ -1014,6 +1028,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             hovering = false
             return refresh()
         }
+        if restartIfEdgeChanged(rawList) { return }
         // Cocoa and AX share the x axis; y is flipped.
         let along = edge == .bottom ? cursor.x : primary.frame.height - cursor.y
         func distance(_ f: CGRect) -> CGFloat { abs((edge == .bottom ? f.midX : f.midY) - along) }
@@ -1396,7 +1411,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let dimmed = itemsToDim(items, hidden: hidden)
         elements = Dictionary(uniqueKeysWithValues: dimmed.map { ($0.id, $0.element) })
         if canSlide || Settings.autohides { watchMotion(dimmed, list: list) } else { stopWatchingMotion() }
-        if let list { edge = Self.edge(of: list, primary: primary.frame) }
+        if let list {
+            let new = Self.edge(of: list, primary: primary.frame)
+            if new != edge { itemOverhang = nil }
+            edge = new
+        }
         // Following is only needed when magnification or auto-hide moves icons around.
         let shown = Settings.magnifies || Settings.autohides ? list.map(shownList) : nil
         hoverRect = shown.map { makeHoverRect(list: $0, primaryHeight: primary.frame.height, magnified: true) }
@@ -1408,7 +1427,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if atRest, let list, let first = items.first {
             restLength = edge == .bottom ? first.frame.width : first.frame.height
             restPadding = (edge == .bottom ? list.height : list.width) - restLength
-            if Settings.autohides, visibleFraction(list) == 0 { itemOverhang = outer(first.frame) - outer(list) }
+            if Settings.autohides, visibleFraction(list) == 0 {
+                let overhang = outer(first.frame) - outer(list)
+                if overhang != itemOverhang { log("auto-hidden at \(edge): list=\(list) first=\(first.frame) overhang=\(overhang)") }
+                itemOverhang = overhang
+            }
         }
         // Nothing was dimmed until now, so the Dock may never have been read at rest. Icons away from the
         // cursor aren't magnified.
