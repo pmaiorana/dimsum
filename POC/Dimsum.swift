@@ -3,6 +3,7 @@
 // Run:   POC/dimsum   (the launching terminal needs Accessibility permission)
 import AppKit
 import ApplicationServices
+import ScreenCaptureKit
 import ServiceManagement
 import Sparkle
 import SwiftUI
@@ -155,6 +156,12 @@ func log(_ s: @autoclosure () -> String) {
     fputs(logClock.string(from: Date()) + s() + "\n", stderr)
 }
 
+/// DIMSUM_NO_PERMISSION=dock,screen acts as if these are missing and asks macOS for nothing, for testing setup.
+enum Permissions {
+    static let pretendMissing = Set((ProcessInfo.processInfo.environment["DIMSUM_NO_PERMISSION"] ?? "").split(separator: ",").map(String.init))
+    static var dock: Bool { !pretendMissing.contains("dock") && AXIsProcessTrusted() }
+}
+
 // MARK: - Settings
 
 enum Settings {
@@ -180,7 +187,14 @@ enum Settings {
         UserDefaults.standard.set(value, forKey: modeKey(key))
     }
 
-    /// Pixels of icon inside each Dock item; item width = tilesize + spacing.
+    /// Translucent icons: overlays show the Dock's own background instead of a flat tint. It needs Screen
+    /// Recording permission; without it the tint is used.
+    static var translucent: Bool {
+        get { UserDefaults.standard.object(forKey: "translucent") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "translucent") }
+    }
+
+    /// The icon size set in the Dock's settings. A crowded Dock draws them smaller.
     static var tileSize: CGFloat { dock("tilesize") as? CGFloat ?? 48 }
     static var magnifies: Bool { dock("magnification") as? Bool ?? false }
     static var autohides: Bool { dock("autohide") as? Bool ?? false }
@@ -195,8 +209,82 @@ enum Settings {
 
 // MARK: - Overlay
 
+/// A picture of the Dock with its icons painted out: what you'd see through a translucent icon.
+///
+/// An overlay that draws this over an icon at 50% gives exactly what a 50% opaque icon would look like. Where
+/// there is no icon it draws what's already there, which changes nothing. So its shape doesn't have to match the
+/// icon's edge or its badge, only cover them.
+struct Plate {
+    let image: CGImage
+    let frame: NSRect // Cocoa screen coordinates
+
+    /// Fills each icon's part of the picture from the clear gaps on either side of it. The Dock's background is
+    /// blurred, so it changes little over that distance.
+    /// - Parameters:
+    ///   - spans: for each Dock item in order, where it is along the Dock (it ends in the middle of the gap to the
+    ///     next one) and the pixel rows its icon and badge cover (columns, on a vertical Dock). In pixels from the
+    ///     picture's top left. Magnified icons cover more rows.
+    static func paintingOutIcons(in shot: CGImage, spans: [(along: Range<Int>, across: Range<Int>)], vertical: Bool) -> CGImage? {
+        let width = shot.width, height = shot.height, bytesPerRow = width * 4
+        guard let space = shot.colorSpace, space.model == .rgb,
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bytesPerRow,
+                                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = ctx.data else { return nil }
+        ctx.draw(shot, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let px = data.assumingMemoryBound(to: UInt8.self)
+        let length = vertical ? height : width
+        let alongStep = vertical ? bytesPerRow : 4, acrossStep = vertical ? 4 : bytesPerRow
+        let spans = spans.filter { $0.along.lowerBound >= 1 && $0.along.upperBound < length - 1 && !$0.along.isEmpty }
+        guard let last = spans.last else { return nil }
+        for row in 0..<(vertical ? width : height) where spans.contains(where: { $0.across.contains(row) }) {
+            let line = px + row * acrossStep
+            for channel in 0..<3 {
+                // All read before any is filled in.
+                func read(_ g: Int) -> Float {
+                    (Float(line[(g - 1) * alongStep + channel]) + Float(line[g * alongStep + channel])
+                        + Float(line[(g + 1) * alongStep + channel])) / 3
+                }
+                let gaps = spans.map { read($0.along.lowerBound) } + [read(last.along.upperBound)]
+                // The median of three gaps drops one that a badge's shadow or an odd-shaped icon reaches into.
+                let clear = gaps.indices.map { i in
+                    i == 0 || i == gaps.count - 1 ? gaps[i] : [gaps[i - 1], gaps[i], gaps[i + 1]].sorted()[1]
+                }
+                for (i, span) in spans.enumerated() where span.across.contains(row) {
+                    let step = (clear[i + 1] - clear[i]) / Float(span.along.count)
+                    for at in span.along {
+                        let value = clear[i] + step * Float(at - span.along.lowerBound)
+                        line[at * alongStep + channel] = UInt8(max(0, min(255, value.rounded())))
+                    }
+                }
+            }
+        }
+        return ctx.makeImage()
+    }
+}
+
+/// Takes the pictures that `Plate`s are made from. Each one lights macOS's screen recording dot in the menu bar for
+/// several seconds, so this takes single shots, only when something behind the Dock has changed.
+enum DockCamera {
+    static var allowed: Bool { !Permissions.pretendMissing.contains("screen") && CGPreflightScreenCaptureAccess() }
+
+    /// A shot of part of the screen, exactly as it looks, in Cocoa coordinates. Calls back on the main queue.
+    ///
+    /// It includes dimsum's own overlays. Leaving them out takes an `SCContentFilter`, and with one of those the
+    /// shadows that windows cast on the Dock are missing, which left a pale halo around each icon (measured on
+    /// macOS 27.3). `Plate` only reads the gaps between icons, which the overlays don't cover.
+    static func shoot(_ frame: NSRect, done: @escaping (CGImage?) -> Void) {
+        guard let primary = NSScreen.screens.first else { return done(nil) }
+        let rect = CGRect(x: frame.minX, y: primary.frame.height - frame.maxY, width: frame.width, height: frame.height)
+        SCScreenshotManager.captureImage(in: rect) { image, error in
+            if let error { log("shot failed: \(error)") }
+            DispatchQueue.main.async { done(image) }
+        }
+    }
+}
+
 final class OverlayView: NSView {
     var icon: NSImage?
+    var iconKey = "" // identifies the icon among cached masks
     var tint: NSColor = .black
     var badge: String?
     /// Where the icon sits inside the view. Not the full bounds: windows snap to whole points,
@@ -222,7 +310,7 @@ final class OverlayView: NSView {
     }
 
     func beginLive(side: CGFloat, scale: CGFloat) {
-        guard live == nil else { return }
+        guard live == nil, glass == nil else { return }
         livePixels = Int((side * scale).rounded(.up))
         guard let picture = livePicture() else { return }
         let new = CALayer()
@@ -234,8 +322,7 @@ final class OverlayView: NSView {
         needsDisplay = true // clears the normal drawing
     }
 
-    /// The badge changed: draw the picture again.
-    func redrawLive() {
+    private func redrawLive() {
         guard let live else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -256,7 +343,131 @@ final class OverlayView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if live == nil { paint(icon: iconRect, bounds: bounds) }
+        if live == nil, glass == nil { paint(icon: iconRect, bounds: bounds) }
+    }
+
+    // MARK: Translucent
+
+    /// Shows the part of the plate that's behind the icon, through a soft mask a little larger than the icon.
+    private var glass: CALayer?
+    private let glassMask = CALayer()
+    private var plate: Plate?
+    private var maskPixels = 0
+    /// How far an auto-hiding Dock has slid out from where the plate's picture shows it. The background slides too.
+    static var slide = CGVector.zero
+    /// While the Dock is followed the mask is wider: see `spread`.
+    var isFollowing = false { didSet { if isFollowing != oldValue { updateMask() } } }
+    /// Drawing one takes many passes, and an auto-hiding Dock needs them each time it comes out.
+    private static let masks = NSCache<NSString, CGImage>()
+
+    /// The mask's margin around the icon's square, as a part of the icon's size. Room for `spread` and its soft edge.
+    static let margin: CGFloat = 0.12
+    /// How far the mask reaches past the icon, as a part of the icon's size. While following, the dimming can be a
+    /// frame behind a moving icon, and a wide edge hides it. (The clear space between two icons is about 0.2.) At
+    /// rest there's nothing to hide, and a wide edge would show as a faint outline, where it covers the icon's shadow.
+    private var spread: CGFloat { isFollowing ? 0.065 : 0.03 }
+
+    /// nil goes back to the tint.
+    func setPlate(_ new: Plate?, strength: CGFloat, pixels: Int) {
+        guard let new else {
+            guard glass != nil else { return }
+            glass?.removeFromSuperlayer()
+            glass = nil
+            plate = nil
+            maskPixels = 0 // out of date by the next time it's used
+            needsDisplay = true
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let layer = glass ?? CALayer()
+        if glass == nil {
+            endLive()
+            layer.mask = glassMask
+            glassMask.minificationFilter = .trilinear
+            self.layer?.addSublayer(layer)
+            glass = layer
+            needsDisplay = true // clears the tint
+        }
+        layer.opacity = Float(strength)
+        if plate?.image !== new.image {
+            // The background changed: blend to the new one, but only if an old one was showing.
+            if plate != nil {
+                let blend = CATransition()
+                blend.duration = 0.25
+                layer.add(blend, forKey: "plate")
+            }
+            layer.contents = new.image
+        }
+        plate = new
+        if maskPixels != pixels {
+            maskPixels = pixels
+            updateMask()
+        }
+    }
+
+    /// Draws the mask, or takes it from the ones already drawn.
+    private func updateMask() {
+        guard glass != nil else { return }
+        let key = "\(iconKey) \(badge ?? "") \(maskPixels) \(spread)" as NSString
+        let picture = Self.masks.object(forKey: key) ?? maskPicture(pixels: maskPixels)
+        if let picture { Self.masks.setObject(picture, forKey: key) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        glassMask.contents = picture
+        CATransaction.commit()
+    }
+
+    /// `icon` is in the superview's coordinates. Only layer geometry changes, so this can run every frame.
+    func placeGlass(_ icon: NSRect) {
+        guard let glass, let plate else { return }
+        let region = icon.insetBy(dx: -icon.width * Self.margin, dy: -icon.height * Self.margin)
+        glass.frame = region.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        glassMask.frame = glass.bounds
+        let onScreen = region.offsetBy(dx: OverlayStrip.shared.origin.x - Self.slide.dx, dy: OverlayStrip.shared.origin.y - Self.slide.dy)
+        glass.contentsRect = CGRect(x: (onScreen.minX - plate.frame.minX) / plate.frame.width,
+                                    y: (onScreen.minY - plate.frame.minY) / plate.frame.height,
+                                    width: region.width / plate.frame.width, height: region.height / plate.frame.height)
+    }
+
+    /// The icon and badge, spread outward and softened.
+    private func maskPicture(pixels: Int) -> CGImage? {
+        guard let icon, pixels > 0,
+              let ctx = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let side = CGFloat(pixels) / (1 + 2 * Self.margin)
+        let square = NSRect(x: side * Self.margin, y: side * Self.margin, width: side, height: side)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        func shape(_ rect: NSRect) {
+            icon.draw(in: rect)
+            if let badge { NSColor.black.setFill(); badgePath(for: badge, on: rect).fill() }
+        }
+        // Rings of copies. Each is partly clear, so they add up to solid near the icon and fade out past it.
+        for (reach, alpha) in [(1.0, 0.35), (0.8, 0.5), (0.55, 1.0), (0.25, 1.0)] {
+            ctx.setAlpha(alpha)
+            for i in 0..<24 {
+                let angle = CGFloat(i) / 24 * 2 * .pi, r = side * spread * reach
+                // Less spread below, where the running-app dot is.
+                let dy = sin(angle) * r
+                ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                shape(square.offsetBy(dx: cos(angle) * r, dy: dy < 0 ? dy * 0.5 : dy))
+                ctx.endTransparencyLayer()
+            }
+        }
+        ctx.setAlpha(1)
+        shape(square)
+        return ctx.makeImage()
+    }
+
+    /// The badge changed: draw whichever picture is in use again.
+    func badgeChanged() {
+        needsDisplay = true
+        redrawLive()
+        updateMask()
     }
 
     private func paint(icon iconRect: NSRect, bounds: NSRect) {
@@ -271,13 +482,13 @@ final class OverlayView: NSView {
         ctx.endTransparencyLayer()
     }
 
-    /// The Dock's badge: a circle 0.39× the icon size, flush with the icon's top-right corner
-    /// (measured on macOS 27). Longer text widens it into a pill that grows to the left (estimated).
+    /// The Dock's badge: a circle 0.38× the icon size, flush with the top-right corner of the icon's square.
+    /// Longer text widens it to the left. (Measured on macOS 27.3 with one, two and three digits.)
     func badgePath(for text: String, on iconRect: NSRect) -> NSBezierPath {
-        let d = iconRect.width * 0.39
-        let font = NSFont.systemFont(ofSize: d * 0.6, weight: .medium)
+        let d = iconRect.width * 0.38
+        let font = NSFont.systemFont(ofSize: d * 0.514, weight: .medium)
         let textWidth = (text as NSString).size(withAttributes: [.font: font]).width
-        let w = max(d, textWidth + d * 0.6)
+        let w = max(d, textWidth + d * 0.235)
         let r = NSRect(x: iconRect.maxX - w, y: iconRect.maxY - d, width: w, height: d)
         return NSBezierPath(roundedRect: r, xRadius: d / 2, yRadius: d / 2)
     }
@@ -291,6 +502,7 @@ final class OverlayStrip {
     private let panel: NSPanel
     private let container = NSView()
     var origin: NSPoint { panel.frame.origin }
+    var frame: NSRect { panel.frame }
 
     private init() {
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -378,27 +590,47 @@ final class Overlay {
         // Fades run on the view's layer with Core Animation, not on the window's alpha: AppKit's window
         // fade mishandles being interrupted (a reversed fade could later finish instantly).
         view.wantsLayer = true
-        view.icon = NSWorkspace.shared.icon(forFile: url.path)
+        (view.icon, view.iconKey) = Self.icon(for: url)
     }
 
-    func update(frame: NSRect, tint: NSColor, badge: String?, instant: Bool = false) {
+    /// Kept for ten minutes, so that the masks drawn from an icon can be used again. (An app update can change it.)
+    private static var icons: [URL: (icon: NSImage, loaded: Date)] = [:]
+    private static func icon(for url: URL) -> (NSImage, String) {
+        icons = icons.filter { $0.value.loaded.timeIntervalSinceNow > -600 }
+        let entry = icons[url] ?? (NSWorkspace.shared.icon(forFile: url.path), Date())
+        icons[url] = entry
+        return (entry.icon, "\(url.path) \(entry.loaded.timeIntervalSince1970)")
+    }
+
+    /// Switches to a new plate while the Dock is followed.
+    func adopt(_ plate: Plate, scale: CGFloat) {
+        view.setPlate(plate, strength: Settings.opacity, pixels: Self.maskPixels(scale: scale))
+        guard let liveFrame else { return }
+        let origin = OverlayStrip.shared.origin
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        view.placeGlass(liveFrame.offsetBy(dx: -origin.x, dy: -origin.y))
+        CATransaction.commit()
+    }
+
+    private static func maskPixels(scale: CGFloat) -> Int {
+        Int((max(Settings.largeSize, Settings.tileSize) * scale * (1 + 2 * OverlayView.margin)).rounded(.up))
+    }
+
+    func update(frame: NSRect, tint: NSColor, badge: String?, plate: Plate?, scale: CGFloat, instant: Bool = false) {
+        setBadge(badge)
+        view.setPlate(plate, strength: Settings.opacity, pixels: Self.maskPixels(scale: scale))
         place(frame)
         if view.tint != tint { view.tint = tint; view.needsDisplay = true }
-        setBadge(badge)
         show(instant: instant)
     }
-
-    /// How far the dimming shape extends past the computed icon edge. When the Dock shrinks to fit,
-    /// it rounds icon sizes in ways that leave up to ~0.5 pt of the icon's rim uncovered otherwise.
-    /// The overhang falls on the Dock background, close in colour to the tint.
-    static let bleed: CGFloat = 0.5
 
     private var visible: Bool { view.superview != nil }
 
     /// Move the overlay to an icon frame (Cocoa screen coordinates) without changing visibility.
     func place(_ iconFrame: NSRect) {
         let origin = OverlayStrip.shared.origin
-        let frame = iconFrame.insetBy(dx: -Self.bleed, dy: -Self.bleed).offsetBy(dx: -origin.x, dy: -origin.y)
+        let frame = iconFrame.offsetBy(dx: -origin.x, dy: -origin.y)
         let x = frame.minX.rounded(.down), y = frame.minY.rounded(.down)
         let outer = NSRect(x: x, y: y, width: (frame.maxX - x).rounded(.up), height: (frame.maxY - y).rounded(.up))
         let inner = frame.offsetBy(dx: -outer.minX, dy: -outer.minY)
@@ -408,10 +640,14 @@ final class Overlay {
         }
         if view.frame != outer { view.frame = outer }
         if view.iconRect != inner { view.iconRect = inner; view.needsDisplay = true }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        view.placeGlass(iconFrame.offsetBy(dx: -origin.x, dy: -origin.y))
+        CATransaction.commit()
     }
 
-    func beginLive(side: CGFloat, scale: CGFloat) { view.beginLive(side: side + 2 * Self.bleed, scale: scale) }
-    func endLive() { view.endLive(); liveFrame = nil }
+    func beginLive(side: CGFloat, scale: CGFloat) { view.isFollowing = true; view.beginLive(side: side, scale: scale) }
+    func endLive() { view.isFollowing = false; view.endLive(); liveFrame = nil }
 
     private var liveFrame: NSRect?
 
@@ -419,10 +655,10 @@ final class Overlay {
     @discardableResult func placeLive(_ iconFrame: NSRect) -> Bool {
         let old = liveFrame ?? view.iconRect.offsetBy(dx: view.frame.minX + OverlayStrip.shared.origin.x,
                                                       dy: view.frame.minY + OverlayStrip.shared.origin.y)
-            .insetBy(dx: Self.bleed, dy: Self.bleed)
         liveFrame = iconFrame
         let origin = OverlayStrip.shared.origin
-        view.placeLive(iconFrame.insetBy(dx: -Self.bleed, dy: -Self.bleed).offsetBy(dx: -origin.x, dy: -origin.y))
+        view.placeLive(iconFrame.offsetBy(dx: -origin.x, dy: -origin.y))
+        view.placeGlass(iconFrame.offsetBy(dx: -origin.x, dy: -origin.y))
         return abs(old.minX - iconFrame.minX) > 0.5 || abs(old.maxX - iconFrame.maxX) > 0.5
             || abs(old.minY - iconFrame.minY) > 0.5 || abs(old.maxY - iconFrame.maxY) > 0.5
     }
@@ -462,8 +698,7 @@ final class Overlay {
         guard view.badge != badge else { return }
         log("badge \(url.lastPathComponent): \(view.badge ?? "none") -> \(badge ?? "none")")
         view.badge = badge
-        view.needsDisplay = true
-        view.redrawLive()
+        view.badgeChanged()
     }
 
     func hide(then done: (() -> Void)? = nil) {
@@ -596,7 +831,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // permission is missing and nothing can work until it's granted.
         if !launchedAtLogin() || !trusted { showSettings() }
         // macOS's own prompt also adds dimsum to the list in System Settings.
-        if !trusted { _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) }
+        if !trusted, Permissions.pretendMissing.isEmpty {
+            _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        }
     }
 
     // MARK: Accessibility permission
@@ -607,7 +844,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Starts or stops dimming when permission is granted or removed. Checked every second while it's
     /// missing, so dimming starts soon after it's granted, and every 5 seconds otherwise.
     func checkPermission() {
-        let now = AXIsProcessTrusted()
+        let now = Permissions.dock
+        settingsModel.updateCanRecord()
         guard now != trusted || permissionTimer == nil else { return }
         log("accessibility permission \(now)")
         trusted = now
@@ -620,6 +858,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             observeDock()
             rescanHidden()
             lastHidden = hiddenURLs // apps already hidden fade in as usual
+            // One request at a time: this one once the required permission is there.
+            settingsModel.offerToRecord()
         }
         refresh()
     }
@@ -729,6 +969,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if hiddenURLs != lastHidden { return refresh() }
         }
         guard !hiddenApps.isEmpty else { return overlays.isEmpty ? () : refresh() }
+        updatePlate()
         if DockAX.signature() != lastSignature || Date().timeIntervalSince(lastFullRead) > Self.backstopInterval {
             return refresh()
         }
@@ -926,6 +1167,130 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // MARK: Translucent icons
+
+    var plate: Plate?
+    var plateSignature = "" // what was behind the Dock when the plate's picture was taken
+    var lastBackdrop = "" // what was behind it at the last check
+    var shooting = false
+    var lastShot = Date.distantPast
+    var confirmShot = false // take one more once the background has had time to settle
+    var shotFailed = false // use the tint until a picture works
+
+    var translucent: Bool { Settings.translucent && DockCamera.allowed }
+
+    /// Overlays wait for the first picture instead of flashing the tint. Not with auto-hide: the picture can't be
+    /// taken until the Dock is out, and the icons are visible before that.
+    var waitingForPlate: Bool { translucent && !Settings.autohides && plate == nil && !shotFailed }
+
+    /// Everything the Dock's background is made from, without taking a picture: the windows that reach behind it
+    /// (the wallpaper is one), the Dock's own frame, and light or dark mode.
+    func backdropSignature(list: CGRect) -> String {
+        let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        let behind = windows.compactMap { w -> String? in
+            guard (w[kCGWindowLayer as String] as? Int ?? 0) < dockLevel,
+                  let bounds = (w[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
+                  bounds.intersects(list) else { return nil }
+            return "\(w[kCGWindowNumber as String] ?? 0):\(bounds)"
+        }
+        let wallpaper = NSScreen.screens.compactMap { NSWorkspace.shared.desktopImageURL(for: $0)?.path }
+        return "\(list) \(NSApp.effectiveAppearance.name.rawValue) \(wallpaper) \(behind)"
+    }
+
+    /// Takes a new picture if the background changed. While it keeps changing (a window being dragged, Spaces
+    /// sliding), once a second; otherwise as soon as it's the same twice in a row.
+    func updatePlate() {
+        guard translucent, !Settings.autohides, !shooting, !overlays.isEmpty || waitingForPlate, !hovering, !following, settleTimer == nil,
+              let el = DockAX.list(), let list = DockAX.frame(el), visibleFraction(list) >= 0.9 else { return }
+        let now = backdropSignature(list: list), steady = now == lastBackdrop
+        lastBackdrop = now
+        let age = Date().timeIntervalSince(lastShot)
+        guard plate == nil && !shotFailed || (now != plateSignature && (steady || age > 1))
+            || (confirmShot && age > 2) || age > 300 else { return }
+        // The Dock's glass eases to its new colour for a while after what's behind it changes.
+        confirmShot = now != plateSignature
+        takePlate(signature: now)
+    }
+
+    var lastRevealCheck = 0.0
+
+    /// The same for an auto-hiding Dock, which is only on screen while it's followed. Called while it isn't moving.
+    /// Until this has taken a new picture, the last one is used: it slides in with the Dock.
+    func updateRevealedPlate(at now: Double) {
+        guard translucent, !shooting, !overlays.isEmpty, now - lastRevealCheck > 0.1 else { return }
+        lastRevealCheck = now
+        guard let el = DockAX.list(), let list = DockAX.frame(el), visibleFraction(list) > 0.99,
+              abs(outer(list) - outer(shownList(list))) < 1,
+              let screen = screensAX.first(where: { $0.intersects(list) }) else { return }
+        // The whole edge of the screen, since the Dock's own frame changes as it magnifies.
+        let area = edge == .bottom ? CGRect(x: screen.minX, y: list.minY, width: screen.width, height: screen.maxY - list.minY)
+            : CGRect(x: edge == .left ? screen.minX : list.minX, y: screen.minY,
+                     width: edge == .left ? list.maxX - screen.minX : screen.maxX - list.minX, height: screen.height)
+        let signature = backdropSignature(list: area), age = Date().timeIntervalSince(lastShot)
+        guard plate == nil && !shotFailed || signature != plateSignature || (confirmShot && age > 1) || age > 300 else { return }
+        confirmShot = signature != plateSignature
+        takePlate(signature: signature)
+    }
+
+    func takePlate(signature: String) {
+        guard let primary = NSScreen.screens.first else { return }
+        let before = DockAX.appItems()
+        guard let list = before.list, following || dockAtRest(before.items, others: before.others) else { return }
+        shooting = true
+        lastShot = Date()
+        let strip = stripFrame(list: list, primaryHeight: primary.frame.height)
+        let edge = edge
+        DockCamera.shoot(strip) { [weak self] shot in
+            guard let self else { return }
+            self.shooting = false
+            let after = DockAX.appItems()
+            guard after.items.map(\.frame) == before.items.map(\.frame), after.list == before.list else {
+                log("plate: the Dock moved during the shot")
+                self.lastShot = .distantPast // the next check tries again
+                return self.waitingForPlate ? DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.refresh() } : ()
+            }
+            let vertical = edge != .bottom
+            let made = shot.flatMap { shot -> CGImage? in
+                let scale = CGFloat(shot.width) / strip.width
+                let top = primary.frame.height - strip.maxY // the picture's top in AX coordinates
+                func pixels(_ from: CGFloat, _ to: CGFloat) -> Range<Int> {
+                    let low = Int((from * scale).rounded())
+                    return low..<max(low, Int((to * scale).rounded()))
+                }
+                // Items sit side by side, so their ends are the middles of the gaps.
+                let spans = (before.items.map(\.frame) + before.others)
+                    .sorted { vertical ? $0.minY < $1.minY : $0.minX < $1.minX }
+                    .map { f -> (along: Range<Int>, across: Range<Int>) in
+                        let icon = self.liveIconRect(for: f, list: list, primaryHeight: primary.frame.height)
+                        let low = vertical ? icon.minX - strip.minX : strip.maxY - icon.maxY
+                        let high = vertical ? icon.maxX - strip.minX : strip.maxY - icon.minY
+                        let margin = icon.width * 0.1 // what an overlay covers past the icon
+                        // Not past the icon on the side nearest the screen edge, where the running-app dots are.
+                        return (vertical ? pixels(f.minY - top, f.maxY - top) : pixels(f.minX - strip.minX, f.maxX - strip.minX),
+                                edge == .left ? pixels(low, high + margin) : pixels(low - margin, high))
+                    }
+                return Plate.paintingOutIcons(in: shot, spans: spans, vertical: vertical)
+            }
+            log("plate: \(made == nil ? "failed" : "taken")")
+            self.shotFailed = made == nil
+            self.plateSignature = signature
+            if let made {
+                let plate = Plate(image: made, frame: strip)
+                self.plate = plate
+                if self.following { for o in self.overlays.values { o.adopt(plate, scale: self.followScale) } }
+            }
+            self.refresh()
+        }
+    }
+
+    /// Settings or permission changed.
+    func resetPlate() {
+        plate = nil
+        shotFailed = false
+        refresh()
+    }
+
     // MARK: Auto-hide
 
     /// How far out (toward the screen edge) a rectangle reaches. AX coordinates.
@@ -965,6 +1330,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard Settings.autohides,
               let screen = screensAX.min(by: { abs(outer($0) - outer(list)) < abs(outer($1) - outer(list)) }) else { return list }
         return movedOut(list, by: min(0, outer(screen) - Self.shownGap - outer(list)))
+    }
+
+    /// Tells the overlays how far the Dock has slid out from where it's shown.
+    func setSlide(_ list: CGRect) {
+        let d = outer(list) - outer(shownList(list))
+        switch edge {
+        case .bottom: OverlayView.slide = CGVector(dx: 0, dy: -d)
+        case .right: OverlayView.slide = CGVector(dx: d, dy: 0)
+        case .left: OverlayView.slide = CGVector(dx: -d, dy: 0)
+        }
     }
 
     /// How much further out icons' item frames reach than the Dock's own frame. nil until read while it's hidden.
@@ -1009,6 +1384,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastChange = 0.0 // when an icon or the cursor last moved
     var lastDockMove = 0.0
     var lastRestCheck = 0.0
+    /// Dimming can be hidden, waiting for the Dock to settle, when the cursor arrives. Following knows where the
+    /// icons are, so its first placement shows it again.
+    var reshow = false
     var followIdle = false
     var followStats: [Double] = [] // read times in ms, for the debug log
     // Also for the debug log: passes the last read took, reads repeated, checks that came late, when the last one ran.
@@ -1023,6 +1401,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         followScale = screen.backingScaleFactor
         for o in overlays.values { o.beginLive(side: max(Settings.largeSize, Settings.tileSize), scale: followScale) }
         probe = nil
+        reshow = true
         lastChange = CACurrentMediaTime()
         lastDockMove = lastChange
         followStats = []
@@ -1039,8 +1418,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setFollowPace(idle: false)
         timer.resume()
         log("follow start")
-        // An auto-hidden Dock has no overlays yet. Add them now, so they slide in with it.
-        if Settings.autohides, enabled, trusted, let primary = NSScreen.screens.first {
+        // An auto-hidden Dock has no overlays yet. Add them now, so they slide in with it. Nor does one the cursor
+        // reached before the first picture was taken: use the tint until the cursor leaves.
+        if Settings.autohides || waitingForPlate, enabled, trusted, let primary = NSScreen.screens.first {
             dimWhileFollowing(hiddenURLs, primaryHeight: primary.frame.height)
         }
     }
@@ -1102,6 +1482,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let frozen = showDesktop.isAnimating()
         if let probe, DockAX.frame(probe.element) == probe.frame {
+            if Settings.autohides, started - lastDockMove > 0.05 { updateRevealedPlate(at: started) }
             guard started - max(lastDockMove, lastRestCheck) > 0.05 else { return }
             if !hovering {
                 lastRestCheck = started
@@ -1135,10 +1516,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // Only the dimmed icons still in the Dock are read, plus its two end items: at least one of those
         // isn't magnified, which gives the resting length and the Dock's exact position.
-        var present: [(overlay: Overlay, element: AXUIElement)] = []
+        var present: [(id: ItemID, overlay: Overlay, element: AXUIElement)] = []
         for (id, overlay) in overlays {
             if let el = elements[id], children.contains(where: { CFEqual($0, el) }) {
-                present.append((overlay, el))
+                present.append((id, overlay, el))
             } else {
                 overlay.hideNow() // its icon left the Dock, e.g. it's being dragged out
                 noteDragged(id.url)
@@ -1162,6 +1543,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         updateRestLength(known, list: rawList)
         let list = exactList(rawList, frames: known)
+        setSlide(list)
         var moved = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1170,6 +1552,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if item.overlay.placeLive(liveIconRect(for: frame, list: list, primaryHeight: primary.frame.height)) { moved = true }
         }
         CATransaction.commit()
+        if reshow {
+            reshow = false
+            for (item, frame) in zip(present, frames) where frame != nil && bouncing[item.id] == nil { item.overlay.show() }
+        }
         if moved, frozen { hideForFreeze() }
     }
 
@@ -1202,7 +1588,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Where a magnified icon is. It grows away from the screen edge, and the spacing around it doesn't grow.
     func liveIconRect(for f: CGRect, list: CGRect, primaryHeight: CGFloat) -> NSRect {
-        let gap = restLength * 4 / (Settings.tileSize + 4)
+        let gap = Self.spacing
         let restSide = restLength - gap
         let side = (edge == .bottom ? f.width : f.height) - gap
         // The Dock's position is whole points except while it slides (auto-hide). Round as if it were whole,
@@ -1594,6 +1980,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if atRest, let list, let first = items.first {
             restLength = edge == .bottom ? first.frame.width : first.frame.height
             restPadding = (edge == .bottom ? list.height : list.width) - restLength
+            learnSpacing(list: list)
             if Settings.autohides, visibleFraction(list) == 0 {
                 let overhang = outer(first.frame) - outer(list)
                 if overhang != itemOverhang { log("auto-hidden at \(edge): list=\(list) first=\(first.frame) overhang=\(overhang)") }
@@ -1625,13 +2012,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         OverlayStrip.shared.setFrame(stripFrame(list: list, primaryHeight: primary.frame.height))
-        let tint = tint()
+        OverlayView.slide = .zero
+        if !dimmed.isEmpty, waitingForPlate { return updatePlate() } // comes back here when it's taken
+        let tint = tint(), plate = translucent ? plate : nil
+        let scale = NSScreen.screens.first { $0.frame.intersects(OverlayStrip.shared.frame) }?.backingScaleFactor ?? 2
         for item in dimmed {
             let overlay = overlays[item.id] ?? Overlay(url: item.url)
             overlays[item.id] = overlay
             if bouncing[item.id] != nil { continue } // shown again once it lands
             overlay.update(frame: iconRect(for: item.frame, list: list, primaryHeight: primary.frame.height), tint: tint,
-                           badge: resolvedBadge(url: item.url, reported: item.badge),
+                           badge: resolvedBadge(url: item.url, reported: item.badge), plate: plate, scale: scale,
                            instant: justHidden.contains(item.url))
         }
         justHidden.subtract(dimmed.map(\.url))
@@ -1660,14 +2050,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let list = exactList(rawList, frames: items.map(\.frame))
         let offScreen = Settings.autohides && visibleFraction(list) < 0.1 // no need to fade in
         OverlayStrip.shared.setFrame(stripFrame(list: shownList(list), primaryHeight: primaryHeight))
+        setSlide(list)
         for item in itemsToDim(items, hidden: hidden) where overlays[item.id] == nil {
             log("follow: adding \(item.url.lastPathComponent)")
             let overlay = Overlay(url: item.url)
             overlays[item.id] = overlay
             elements[item.id] = item.element
             overlay.update(frame: liveIconRect(for: item.frame, list: list, primaryHeight: primaryHeight), tint: tint(),
-                           badge: resolvedBadge(url: item.url, reported: item.badge),
-                           instant: offScreen || justHidden.contains(item.url))
+                           badge: resolvedBadge(url: item.url, reported: item.badge), plate: translucent ? plate : nil,
+                           scale: followScale, instant: offScreen || justHidden.contains(item.url))
             overlay.beginLive(side: max(Settings.largeSize, Settings.tileSize), scale: followScale)
             justHidden.remove(item.url)
         }
@@ -1710,12 +2101,37 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// on the right they're offset from the icons.)
     static let acrossOffset: CGFloat = 5
 
-    /// The icon is a square. Along the Dock, it's centred in its item; the item is the icon plus
-    /// spacing, in a tilesize : tilesize + 4 ratio that holds when the Dock shrinks to fit the screen.
+    /// The space between two icons. Magnification and the Dock's size don't change it (measured on macOS 27.3 with
+    /// 21–37 pt icons), but a macOS version might, so it's read from the Dock and not assumed. In a Dock with room to
+    /// spare, icons are exactly the size in its settings, and the rest of an item is spacing. A full Dock draws them
+    /// smaller by an unknown amount, so there the last spacing seen is used.
+    static var spacing: CGFloat {
+        get { UserDefaults.standard.object(forKey: "iconSpacing") as? CGFloat ?? 2 }
+        set { UserDefaults.standard.set(newValue, forKey: "iconSpacing") }
+    }
+    /// A reading counts when it's the same twice, a second apart: the Dock's setting and its icons don't change at
+    /// the same moment.
+    var spacingSeen: (value: CGFloat, at: Date)?
+
+    func learnSpacing(list: CGRect) {
+        let value = restLength - Settings.tileSize
+        guard let screen = screensAX.first(where: { $0.intersects(list) }), value > 0, value < 12 else { return spacingSeen = nil }
+        let room = edge == .bottom ? screen.width - list.width : screen.height - list.height
+        // A full Dock leaves 58 to 66 pt of the screen's width (measured on macOS 27.3). On the sides the menu bar takes
+        // some of the height too, and how much is left wasn't measured, so be careful there.
+        guard room > (edge == .bottom ? 68 : 160 + restLength) else { return spacingSeen = nil }
+        guard let seen = spacingSeen, abs(seen.value - value) < 0.05 else { return spacingSeen = (value, Date()) }
+        if seen.at.timeIntervalSinceNow < -1, abs(Self.spacing - value) > 0.05 {
+            log("spacing \(Self.spacing) -> \(value)")
+            Self.spacing = value
+        }
+    }
+
+    /// The icon is a square. Along the Dock, it's centred in its item, which is the icon plus `spacing`.
     /// Inputs are AX (top-left origin); the result is Cocoa (bottom-left origin).
     func iconRect(for f: CGRect, list: CGRect, primaryHeight: CGFloat) -> NSRect {
         let along = edge == .bottom ? f.width : f.height
-        let side = along * Settings.tileSize / (Settings.tileSize + 4)
+        let side = along - Self.spacing
         var x: CGFloat, yTop: CGFloat
         switch edge {
         case .bottom: x = f.midX - side / 2; yTop = list.midY + Self.acrossOffset - side / 2
@@ -1729,6 +2145,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func removeAll() {
         for o in overlays.values { o.hide() }
+        if !Settings.autohides { plate = nil } // out of date by the next time something is dimmed
         overlays.removeAll()
         elements.removeAll()
         positions.removeAll()
@@ -1764,6 +2181,9 @@ final class SettingsModel: ObservableObject {
     @Published var enabled = true { didSet { controller.enabled = enabled; controller.refresh() } }
     @Published var opacity = 50 { didSet { Settings.opacity = CGFloat(opacity) / 100; controller.refresh() } }
     @Published var tint = 36 { didSet { Settings.tintWhite = CGFloat(tint) / 100; controller.refresh() } }
+    @Published var translucent = true { didSet { Settings.translucent = translucent; controller.resetPlate() } }
+    /// Whether dimsum has Screen Recording permission, which translucent icons need.
+    @Published var canRecord = false
     @Published var openAtLogin = false
     /// Whether dimsum has Accessibility permission.
     @Published var trusted = true
@@ -1774,6 +2194,8 @@ final class SettingsModel: ObservableObject {
     /// Picks up the current values each time the window opens.
     func reload() {
         enabled = controller.enabled
+        translucent = Settings.translucent
+        canRecord = DockCamera.allowed
         loadDimming()
         openAtLogin = SMAppService.mainApp.status == .enabled
         autoUpdate = controller.updaterController.updater.automaticallyChecksForUpdates
@@ -1783,6 +2205,40 @@ final class SettingsModel: ObservableObject {
     func loadDimming() {
         opacity = Int((Settings.opacity * 100).rounded())
         tint = Int((Settings.tintWhite * 100).rounded())
+    }
+
+    /// Whether the setup card has been finished or skipped.
+    @Published var setupDone = UserDefaults.standard.bool(forKey: "setupDone") {
+        didSet { UserDefaults.standard.set(setupDone, forKey: "setupDone") }
+    }
+    var needsSetup: Bool { !trusted || (!setupDone && translucent && !canRecord) }
+
+    func updateCanRecord() {
+        let now = DockCamera.allowed
+        guard now != canRecord else { return }
+        canRecord = now
+        controller.resetPlate()
+    }
+
+    /// Asks for Screen Recording the first time dimsum runs, with the setup card in view to say what it's for.
+    func offerToRecord() {
+        updateCanRecord()
+        guard !canRecord, Settings.translucent, !setupDone, !UserDefaults.standard.bool(forKey: "askedToRecord"),
+              Permissions.pretendMissing.isEmpty else { return }
+        UserDefaults.standard.set(true, forKey: "askedToRecord")
+        controller.showSettings()
+        CGRequestScreenCaptureAccess()
+    }
+
+    /// macOS asks once. After that it only opens System Settings, and the permission starts working when dimsum
+    /// is reopened (macOS offers to do that).
+    func askToRecord() {
+        UserDefaults.standard.set(true, forKey: "askedToRecord")
+        if !CGRequestScreenCaptureAccess() {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+        }
+        canRecord = DockCamera.allowed
+        controller.resetPlate()
     }
 
     func setOpenAtLogin(_ on: Bool) {
@@ -1812,10 +2268,11 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             header
             Group {
-                if model.trusted {
-                    DockPreview(enabled: model.enabled, tint: Color(white: Double(model.tint) / 100, opacity: Double(model.opacity) / 100))
+                if !model.needsSetup {
+                    DockPreview(enabled: model.enabled, strength: model.translucent && model.canRecord ? Double(model.opacity) / 100 : nil,
+                                tint: Color(white: Double(model.tint) / 100, opacity: Double(model.opacity) / 100))
                 } else {
-                    permissionBanner
+                    setupCard
                 }
             }
             .padding(.horizontal, 20)
@@ -1838,6 +2295,14 @@ struct SettingsView: View {
                         Text("Light").tag(90)
                     }
                     .pickerStyle(.segmented)
+                    .disabled(model.translucent && model.canRecord) // only used without translucent icons
+                    Toggle(isOn: $model.translucent) {
+                        Text("Translucent icons")
+                        Text("Shows the Dock through hidden apps’ icons. Needs Screen Recording permission.")
+                    }
+                    if model.translucent, !model.canRecord {
+                        Button("Allow Screen Recording…") { model.askToRecord() }
+                    }
                 } header: {
                     Text(colorScheme == .dark ? "Dark mode" : "Light mode")
                 }
@@ -1885,23 +2350,39 @@ struct SettingsView: View {
         .padding(.bottom, 16)
     }
 
-    /// Takes the preview's place until permission is granted.
-    private var permissionBanner: some View {
-        VStack(spacing: 12) {
-            VStack(spacing: 3) {
-                Label("dimsum needs permission to find your Dock icons.", systemImage: "lock.fill")
-                    .font(.callout.weight(.medium))
-                // macOS 27's name for the Accessibility permission.
-                Text("Turn it on under Device Control and Data Access.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+    /// Takes the preview's place until the permissions are granted, or the optional one is skipped.
+    private var setupCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // "Device Control and Data Access" is macOS 27's name for the Accessibility permission.
+            setupStep("Find your Dock icons", "Required. Turn on dimsum under Device Control and Data Access.", done: model.trusted) {
+                Button("Allow…") { model.controller.openAccessibilitySettings() }.buttonStyle(.borderedProminent)
             }
-            Button("Open System Settings") { model.controller.openAccessibilitySettings() }
-                .buttonStyle(.borderedProminent)
+            Divider()
+            setupStep("Translucent icons", "Optional. Only these need Screen Recording. Without it, icons get a flat tint. "
+                + "Reopen dimsum if you've already turned it on.", done: model.canRecord) {
+                VStack {
+                    Button("Allow…") { model.askToRecord() }
+                    Button("Skip") { model.setupDone = true }.buttonStyle(.link)
+                }
+                .disabled(!model.trusted)
+            }
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: 112)
+        .padding(14)
         .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func setupStep(_ title: String, _ detail: String, done: Bool, @ViewBuilder action: () -> some View) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(done ? .green : .secondary)
+                .accessibilityLabel(done ? "Done" : "Not done")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.callout.weight(.medium))
+                Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            if !done { action() }
+        }
     }
 
     private var footer: some View {
@@ -1922,6 +2403,7 @@ struct SettingsView: View {
 /// dimmed the way the real overlays do it, with the tint cut to the icon's shape.
 struct DockPreview: View {
     let enabled: Bool
+    let strength: Double? // translucent icons; nil uses the tint
     let tint: Color
 
     private static let icons: [(image: NSImage, hidden: Bool)] = [
@@ -1936,8 +2418,10 @@ struct DockPreview: View {
         HStack(spacing: 6) {
             ForEach(Self.icons.indices, id: \.self) { i in
                 let icon = Image(nsImage: Self.icons[i].image).resizable()
+                let dimmed = enabled && Self.icons[i].hidden
                 icon
-                    .overlay { tint.mask { icon }.opacity(enabled && Self.icons[i].hidden ? 1 : 0) }
+                    .overlay { tint.mask { icon }.opacity(dimmed && strength == nil ? 1 : 0) }
+                    .opacity(dimmed ? 1 - (strength ?? 0) : 1)
                     .frame(width: 46, height: 46)
             }
         }

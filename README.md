@@ -14,11 +14,12 @@ It shows at a glance which apps you've hidden with ⌘H. On macOS 27 the setting
 
 ## How it works
 
-dimsum runs in the background. It doesn't change the Dock. It draws a tinted, click-through layer on top of each hidden app's icon.
+dimsum runs in the background. It doesn't change the Dock. It draws a click-through layer on top of each hidden app's icon.
 
 - It finds hidden apps through `NSWorkspace`.
 - It finds where each icon sits through the Dock's Accessibility interface.
-- Each overlay is cut to the shape of the app's icon (and its badge, if it has one), so it looks like the icon is dimmed rather than covered.
+- **Translucent icons** (needs Screen Recording permission): each overlay shows the Dock's own background, partly transparent. dimsum gets it from a picture of the Dock, filling in the icons from the gaps between them. The picture stays in memory and is never saved or sent.
+- Without that permission, each overlay is a flat tint cut to the shape of the app's icon (and its badge, if it has one).
 - Clicks pass through to the Dock.
 
 It also handles:
@@ -33,6 +34,7 @@ It also handles:
 
 1. Download `dimsum-<version>.zip` from the [latest release](https://github.com/pmaiorana/dimsum/releases/latest), unzip it, and move `dimsum.app` to Applications.
 2. Open it. macOS asks for permission: turn on **dimsum** in System Settings → Privacy & Security → Device Control and Data Access (Accessibility in older versions of macOS). Dimming starts once it's on.
+3. macOS then asks for Screen Recording. It's optional: only translucent icons need it, and without it hidden apps' icons get a flat tint. Skip it in dimsum's window, or allow it there later.
 
 It updates itself from then on.
 
@@ -40,6 +42,7 @@ It updates itself from then on.
 
 - macOS 27
 - Device Control and Data Access permission (System Settings → Privacy & Security → Device Control and Data Access)
+- Optional: Screen Recording permission, for translucent icons
 
 ## Build and run
 
@@ -48,9 +51,9 @@ POC/build-app.sh [signing identity]
 open build/dimsum.app
 ```
 
-The build script downloads the pinned Sparkle release into `Vendor/` (not committed) and checks its hash. On first launch, grant dimsum Device Control and Data Access permission. With no signing identity the build is signed ad-hoc, which loses the permission on every rebuild. Pass a certificate's SHA-1 (from `security find-identity -v -p codesigning`) to keep it.
+The build script downloads the pinned Sparkle release into `Vendor/` (not committed) and checks its hash. On first launch, grant dimsum Device Control and Data Access permission. With no signing identity the build is signed ad-hoc, which loses the permission on every rebuild. Pass a certificate's SHA-1 (from `security find-identity -v -p codesigning`) to keep it. Set `DIMSUM_BUNDLE_ID` to build a separate app with its own permissions and no update checks.
 
-Set `DIMSUM_LOG=1` to log hover, fade and refresh events to stderr.
+Set `DIMSUM_LOG=1` to log hover, fade and refresh events to stderr, or `DIMSUM_NO_PERMISSION=dock,screen` to see the setup card as if either permission were missing.
 
 ## Updates and releases
 
@@ -77,7 +80,8 @@ dimsum has no menu bar icon. Open the app to show its settings window; it also a
 - **The switch at the top:** turns dimming on or off.
 - **Preview:** a small Dock that shows how the current opacity and tint look.
 - **Opacity:** how strong the dimming is, 30–70%.
-- **Tint:** Dark, Default or Light. Pick the one closest to your Dock's background, which changes with your wallpaper.
+- **Translucent icons:** on by default. Needs Screen Recording permission; until it's granted, the tint is used.
+- **Tint:** (only without translucent icons) Dark, Default or Light. Pick the one closest to your Dock's background, which changes with your wallpaper.
 - **Light and dark mode:** each keeps its own opacity and tint. The window shows and changes the ones for the mode you're in, and dimsum switches when your Mac does.
 - **Open at login:** on by default.
 - **Check for updates automatically:** on by default. **Check for Updates…** checks now.
@@ -85,7 +89,8 @@ dimsum has no menu bar icon. Open the app to show its settings window; it also a
 
 ## Known limitations
 
-- The tint colour is set by hand. Matching the Dock automatically would need Screen Recording permission.
+- macOS shows its screen recording dot in the menu bar for several seconds after each picture of the Dock. dimsum only takes one when the windows or wallpaper behind the Dock change, and every 5 minutes while something is dimmed. Changes inside a window behind the Dock can take that long to show through.
+- With auto-hide, the Dock slides in with the last picture taken, and a new one is taken once the cursor pauses. The first time, the tint shows until then.
 - The Dock's layout rules (spacing and icon position) were measured on macOS 27 and may change in future versions.
 - It can't go in the Mac App Store, because sandboxed apps can't read other apps' Accessibility information.
 
